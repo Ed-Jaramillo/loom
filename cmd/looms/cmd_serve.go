@@ -59,6 +59,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/orchestration"
 	"github.com/teradata-labs/loom/pkg/prompts"
 	"github.com/teradata-labs/loom/pkg/scheduler"
+	"github.com/teradata-labs/loom/pkg/sentinel/assistant"
 	"github.com/teradata-labs/loom/pkg/server"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
@@ -273,14 +274,17 @@ func registerYAMLBuiltinTools(
 }
 
 // newServerBuiltTool builds the tools.builtin entries that need server wiring
-// and so cannot come from builtin.ByName as declared: today agent_management,
-// whose skill-write hook reloads the registry's skill routers. It returns
-// (nil, nil) for any other name, and an error when it builds the name but
-// cannot configure it. The serve paths (registerYAMLBuiltinTools) and
-// registry-built agents (serverToolFactory) both go through it so they
-// cannot drift.
+// and so cannot come from builtin.ByName as declared: ask_phoenix_assistant
+// and agent_management, whose skill-write hook reloads the registry's skill
+// routers. It returns (nil, nil) for any other name, and an error when it
+// builds the name but cannot configure it. The serve paths
+// (registerYAMLBuiltinTools) and registry-built agents (serverToolFactory)
+// both go through it so they cannot drift.
 func newServerBuiltTool(name string, registry *agent.Registry, logger *zap.Logger, agentManagementLogTag string) (shuttle.Tool, error) {
 	switch {
+	case name == assistant.ToolName:
+		// Needs the server's Phoenix client; built from sentinel.phoenix.
+		return newPhoenixAssistantTool(config, logger)
 	case name == "agent_management" && registry != nil:
 		hook := func(skillName, filePath string) {
 			reloaded, failed := registry.ReloadAllSkillRouters(context.Background())
