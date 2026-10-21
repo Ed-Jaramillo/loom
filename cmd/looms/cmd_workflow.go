@@ -888,6 +888,7 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 	var tracer observability.Tracer
 
 	applyOTLPEnvOverride(&config.Observability, logger)
+	observability.SetPreviewMaxChars(config.Observability.PreviewMaxChars)
 
 	if config.Observability.Enabled {
 		mode := config.Observability.Mode
