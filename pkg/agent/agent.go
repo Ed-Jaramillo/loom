@@ -3499,6 +3499,10 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 	// Execute tool with tracing — always created
 	_, toolSpan := ctx.Tracer().StartSpan(ctx, "agent.tool_execution")
 	toolSpan.SetAttribute("tool_name", toolCall.Name)
+	toolSpan.SetAttribute("tool.name", toolCall.Name)
+	if args, mErr := json.Marshal(toolCall.Input); mErr == nil {
+		toolSpan.SetAttribute("message.preview", truncatePreview(string(args)))
+	}
 	if st.barrierReason != "" {
 		toolSpan.SetAttribute("dispatch.parallel", false)
 		toolSpan.SetAttribute("dispatch.barrier_reason", st.barrierReason)
@@ -3647,6 +3651,9 @@ func endToolSpan(ctx Context, toolSpan *observability.Span, result *shuttle.Resu
 	toolSpan.SetAttribute("success", fmt.Sprintf("%t", err == nil && (result == nil || result.Success)))
 	if result != nil {
 		toolSpan.SetAttribute("execution_time_ms", fmt.Sprintf("%d", result.ExecutionTimeMs))
+		if out, mErr := json.Marshal(result); mErr == nil {
+			toolSpan.SetAttribute("response.preview", truncatePreview(string(out)))
+		}
 	}
 	ctx.Tracer().EndSpan(toolSpan)
 }
