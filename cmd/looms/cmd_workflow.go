@@ -1055,7 +1055,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		return fmt.Errorf("failed to create agent registry: %w", err)
 	}
 	// Stage agents get the server-built tools as under looms serve.
-	registry.SetServerToolFactory(serverToolFactory(registry, logger, "agent_management (workflow)"))
+	registry.SetServerToolFactory(serverToolFactory(registry, nil, logger, "agent_management (workflow)"))
 
 	// Initialize MessageBus and SharedMemory for workflow communication
 	// This enables autonomous agent coordination in iterative workflows

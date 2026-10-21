@@ -204,6 +204,7 @@ func registerYAMLBuiltinTools(
 	logger *zap.Logger,
 	indent string,
 	agentManagementLogTag string,
+	promptRegistry prompts.PromptRegistry,
 ) {
 	if cfg.GetTools().GetDisabled() || cfg.Tools == nil || len(cfg.Tools.Builtin) == 0 {
 		return
@@ -256,7 +257,7 @@ func registerYAMLBuiltinTools(
 		// Tools that need server wiring come from newServerBuiltTool, the
 		// constructor registry-built agents use too (serverToolFactory). A
 		// configuration error is logged and the YAML mention skipped.
-		tool, err := newServerBuiltTool(toolName, registry, logger, agentManagementLogTag)
+		tool, err := newServerBuiltTool(toolName, registry, promptRegistry, logger, agentManagementLogTag)
 		if err != nil {
 			logger.Warn(indent+"  "+toolName+" not registered", zap.Error(err))
 			continue
@@ -274,17 +275,20 @@ func registerYAMLBuiltinTools(
 }
 
 // newServerBuiltTool builds the tools.builtin entries that need server wiring
-// and so cannot come from builtin.ByName as declared: ask_phoenix_assistant
-// and agent_management, whose skill-write hook reloads the registry's skill
-// routers. It returns (nil, nil) for any other name, and an error when it
-// builds the name but cannot configure it. The serve paths
-// (registerYAMLBuiltinTools) and registry-built agents (serverToolFactory)
-// both go through it so they cannot drift.
-func newServerBuiltTool(name string, registry *agent.Registry, logger *zap.Logger, agentManagementLogTag string) (shuttle.Tool, error) {
+// and so cannot come from builtin.ByName as declared: phoenix_list_traces,
+// phoenix_list_spans, ask_phoenix_assistant, and agent_management, whose
+// skill-write hook reloads the registry's skill routers. It returns (nil, nil)
+// for any other name, and an error when it builds the name but cannot
+// configure it. The serve paths (registerYAMLBuiltinTools) and registry-built
+// agents (serverToolFactory) both go through it so they cannot drift.
+func newServerBuiltTool(name string, registry *agent.Registry, promptRegistry prompts.PromptRegistry, logger *zap.Logger, agentManagementLogTag string) (shuttle.Tool, error) {
 	switch {
+	case isPhoenixReadTool(name):
+		// Read-only Phoenix tools; need only sentinel.phoenix.base_url and the key.
+		return newPhoenixReadTool(name, config)
 	case name == assistant.ToolName:
 		// Needs the server's Phoenix client; built from sentinel.phoenix.
-		return newPhoenixAssistantTool(config, logger)
+		return newPhoenixAssistantTool(config, promptRegistry, logger)
 	case name == "agent_management" && registry != nil:
 		hook := func(skillName, filePath string) {
 			reloaded, failed := registry.ReloadAllSkillRouters(context.Background())
@@ -303,9 +307,9 @@ func newServerBuiltTool(name string, registry *agent.Registry, logger *zap.Logge
 // serverToolFactory adapts newServerBuiltTool for agent.Registry, so the
 // agents the registry builds (workflow stages, RPC-created agents) get the
 // same server-built tools as the agents looms serve loads at boot.
-func serverToolFactory(registry *agent.Registry, logger *zap.Logger, agentManagementLogTag string) agent.ServerToolFactory {
+func serverToolFactory(registry *agent.Registry, promptRegistry prompts.PromptRegistry, logger *zap.Logger, agentManagementLogTag string) agent.ServerToolFactory {
 	return func(name string) (shuttle.Tool, error) {
-		return newServerBuiltTool(name, registry, logger, agentManagementLogTag)
+		return newServerBuiltTool(name, registry, promptRegistry, logger, agentManagementLogTag)
 	}
 }
 
@@ -1917,7 +1921,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Agents the registry builds (workflow stages, RPC-created agents)
 		// get the tools only the server can wire, as the agents loaded at
 		// boot do. Installed before any agent is built.
-		registry.SetServerToolFactory(serverToolFactory(registry, logger, "agent_management (registry)"))
+		registry.SetServerToolFactory(serverToolFactory(registry, promptRegistry, logger, "agent_management (registry)"))
 		ctx := context.Background()
 		if err := registry.LoadAgents(ctx); err != nil {
 			logger.Warn("Failed to load agents from registry", zap.Error(err))
@@ -2214,7 +2218,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// Register builtin tools declared in YAML. Shared with the
 				// hot-reload path via registerYAMLBuiltinTools so the two
 				// paths cannot drift.
-				registerYAMLBuiltinTools(ag, cfg, registry, logger, "    ", "agent_management")
+				registerYAMLBuiltinTools(ag, cfg, registry, logger, "    ", "agent_management", promptRegistry)
 
 				// Register contact_human tool with the shared HITL store (if listed in builtin tools)
 				if cfg.Tools != nil {
@@ -3458,7 +3462,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// cannot drift — this previously short-circuited unconditionally
 			// on toolName=="shell_execute" and silently dropped YAML-declared
 			// shell_execute on hot reload under tools.minimal/none.
-			registerYAMLBuiltinTools(newAgent, agentConfig, registry, logger, "  ", "agent_management (reload)")
+			registerYAMLBuiltinTools(newAgent, agentConfig, registry, logger, "  ", "agent_management (reload)", promptRegistry)
 
 			// Register contact_human tool with shared HITL store (if listed in builtin tools)
 			if agentConfig.Tools != nil {
