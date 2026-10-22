@@ -663,12 +663,11 @@ func yamlToProto(yaml *AgentConfigYAML) (*loomv1.AgentConfig, error) {
 	}
 	config.Llm = mainLLM
 
-	// Set defaults for LLM if not specified
+	// Set the MaxTokens default if not specified. Temperature stays 0 when
+	// unset: it falls back to the server's llm.temperature and then to the
+	// provider's default (Bedrock omits the field, since some models reject it).
 	if config.Llm.MaxTokens == 0 {
 		config.Llm.MaxTokens = 4096
-	}
-	if config.Llm.Temperature == 0 {
-		config.Llm.Temperature = 0.7
 	}
 
 	// Convert role-specific LLM configs

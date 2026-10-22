@@ -1308,7 +1308,9 @@ func setDefaults() {
 	viper.SetDefault("llm.mistral_model", "mistral-large-latest")
 	viper.SetDefault("llm.gemini_model", "gemini-3-flash-preview")
 	viper.SetDefault("llm.huggingface_model", "meta-llama/Meta-Llama-3.1-70B-Instruct")
-	viper.SetDefault("llm.temperature", 1.0)
+	// 0 = not configured: each provider applies its own default, and Bedrock
+	// leaves the field out of the request (some models reject it).
+	viper.SetDefault("llm.temperature", 0)
 	viper.SetDefault("llm.max_tokens", 4096)
 	viper.SetDefault("llm.timeout_seconds", 0)
 	viper.SetDefault("llm.concurrency_limit", 2)
