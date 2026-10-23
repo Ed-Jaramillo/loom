@@ -1080,6 +1080,8 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 			registry.SetDecisionShadowStore(dsp.DecisionShadowStore())
 		}
 	}
+	// Stage agents get the server-built tools as under looms serve.
+	registry.SetServerToolFactory(serverToolFactory(registry, logger, "agent_management (workflow)"))
 
 	// Initialize MessageBus and SharedMemory for workflow communication
 	// This enables autonomous agent coordination in iterative workflows
