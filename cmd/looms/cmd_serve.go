@@ -239,18 +239,15 @@ func registerYAMLBuiltinTools(
 			continue
 		}
 
-		var tool shuttle.Tool
-		if toolName == "agent_management" && registry != nil {
-			hook := func(skillName, filePath string) {
-				reloaded, failed := registry.ReloadAllSkillRouters(context.Background())
-				logger.Info(agentManagementLogTag+": skill write triggered router reload",
-					zap.String("skill", skillName),
-					zap.String("file", filePath),
-					zap.Int("reloaded", reloaded),
-					zap.Int("failed", failed))
-			}
-			tool = builtin.NewAgentManagementTool(builtin.WithSkillWriteHook(hook))
-		} else {
+		// Tools that need server wiring come from newServerBuiltTool, the
+		// constructor registry-built agents use too (serverToolFactory). A
+		// configuration error is logged and the YAML mention skipped.
+		tool, err := newServerBuiltTool(toolName, registry, logger, agentManagementLogTag)
+		if err != nil {
+			logger.Warn(indent+"  "+toolName+" not registered", zap.Error(err))
+			continue
+		}
+		if tool == nil {
 			tool = builtin.ByName(toolName)
 		}
 		if tool != nil {
@@ -259,6 +256,39 @@ func registerYAMLBuiltinTools(
 		} else {
 			logger.Warn(indent+"  Unknown builtin tool", zap.String("name", toolName))
 		}
+	}
+}
+
+// newServerBuiltTool builds the tools.builtin entries that need server wiring
+// and so cannot come from builtin.ByName as declared: today agent_management,
+// whose skill-write hook reloads the registry's skill routers. It returns
+// (nil, nil) for any other name, and an error when it builds the name but
+// cannot configure it. The serve paths (registerYAMLBuiltinTools) and
+// registry-built agents (serverToolFactory) both go through it so they
+// cannot drift.
+func newServerBuiltTool(name string, registry *agent.Registry, logger *zap.Logger, agentManagementLogTag string) (shuttle.Tool, error) {
+	switch {
+	case name == "agent_management" && registry != nil:
+		hook := func(skillName, filePath string) {
+			reloaded, failed := registry.ReloadAllSkillRouters(context.Background())
+			logger.Info(agentManagementLogTag+": skill write triggered router reload",
+				zap.String("skill", skillName),
+				zap.String("file", filePath),
+				zap.Int("reloaded", reloaded),
+				zap.Int("failed", failed))
+		}
+		return builtin.NewAgentManagementTool(builtin.WithSkillWriteHook(hook)), nil
+	default:
+		return nil, nil
+	}
+}
+
+// serverToolFactory adapts newServerBuiltTool for agent.Registry, so the
+// agents the registry builds (workflow stages, RPC-created agents) get the
+// same server-built tools as the agents looms serve loads at boot.
+func serverToolFactory(registry *agent.Registry, logger *zap.Logger, agentManagementLogTag string) agent.ServerToolFactory {
+	return func(name string) (shuttle.Tool, error) {
+		return newServerBuiltTool(name, registry, logger, agentManagementLogTag)
 	}
 }
 
@@ -1867,6 +1897,10 @@ func runServe(cmd *cobra.Command, args []string) {
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
 	} else {
+		// Agents the registry builds (workflow stages, RPC-created agents)
+		// get the tools only the server can wire, as the agents loaded at
+		// boot do. Installed before any agent is built.
+		registry.SetServerToolFactory(serverToolFactory(registry, logger, "agent_management (registry)"))
 		ctx := context.Background()
 		if err := registry.LoadAgents(ctx); err != nil {
 			logger.Warn("Failed to load agents from registry", zap.Error(err))
