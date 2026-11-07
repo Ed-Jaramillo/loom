@@ -16,7 +16,7 @@ several) with control flow added.
 
 The engine is a thin, defensive layer over the pure-Go interpreter
 [`github.com/arnodel/golua`](https://github.com/arnodel/golua) v0.3.0 (Lua 5.5,
-Apache-2.0), vendored in `third_party/golua` with fourteen fixes: seven since merged upstream and released in v0.4.0, one still open upstream (#133) and six not
+Apache-2.0), vendored in `third_party/golua` with seventeen fixes: seven since merged upstream and released in v0.4.0, one still open upstream (#133) and nine not
 yet proposed (see "Vendored interpreter" below). Its job is to make an untrusted script safe to run in a shared process:
 bounded in time, CPU, memory and tool calls, unable to crash or block the host, and
 unable to escape through the Lua standard library.
@@ -212,9 +212,10 @@ engine loads the base library per run. The `package` library is not loaded; `str
 Building and attacking the engine (an independent adversarial review, every finding
 reproduced in a separate process) turned up six defects in golua v0.3.0 that an embedder
 cannot fix safely from outside. A seventh came from CodeQL, once the vendored source was
-inside the repository, and an eighth from `go vet`. Review of the engine found six more
-(the last six rows). All are fixed in `third_party/golua`. Of the first eight, upstream merged all but #133
-and released them in v0.4.0; #133 is still open. The last six are not yet in the `ilsiepotamus/golua` fork either. When upstream has released every fix, the directory can be replaced by the module again.
+inside the repository, and an eighth from `go vet`. Review of the engine found six more,
+and the PR review Lua work (plan rows W6.1.2 and W6.1.3, 2026-11-06) found three in `gsub`
+(the last nine rows). All are fixed in `third_party/golua`. Of the first eight, upstream merged all but #133
+and released them in v0.4.0; #133 is still open. The last nine are not yet in the `ilsiepotamus/golua` fork either. When upstream has released every fix, the directory can be replaced by the module again.
 
 | Defect in v0.3.0 (measured) | Fix | Upstream PR |
 |---|---|---|
@@ -232,6 +233,9 @@ and released them in v0.4.0; #133 is still open. The last six are not yet in the
 | A string pattern match ran in Go with the whole remaining CPU budget and checked neither the `Interrupt` nor the time limit until it returned: `string.find(string.rep("a", 60), "a*a*a*a*a*a*b")` took about 3.5 s against a 200 ms wall or a cancel at 100 ms, the same for `match`, `gmatch` and `gsub` (the time grows with about the sixth power of the subject length) | the matcher calls the runtime's poll every 1024 steps, so the match ends on time; the matcher also re-raises panics other than an exhausted budget instead of swallowing them | not yet proposed |
 | `string.rep(s, n, sep)` with `s` and `sep` both empty has a result of size 0, so the memory charge sees nothing, and then loops n times in Go with no CPU charge and no `Interrupt` poll: `string.rep("", 2^62, "")` did not return within 3 s against a 300 ms wall or a cancel at 100 ms | an empty result returns `""` at once, as in reference Lua | not yet proposed |
 | Expanding a named vararg table whose `n` is larger than its array part allocated `n` values uncharged, and a script controls `n` up to 2^30 - 1: with a 32 MiB budget and `xs.n = 1 << 24`, passing `...` to a call grew the heap by 384 MiB before the memory limit fired, and `{...}` ran to completion | the expansion charges `n` values of memory and `n` CPU before it allocates | not yet proposed |
+| `gsub` ran a Go regexp over a string replacement at every match: about 70% of a million-match `gsub` was regexp work charged as a few ticks, and under the race detector the run took 33 times longer instead of about 10 (9.2 s against 0.28 s), so `TestBudgetsStopHostileScripts/gsub expansion` reached its 20 s race wall budget before its memory budget whenever the machine was busy | the replacement is parsed once per call; results, errors and charges are unchanged (differential test against the regexp expansion); the same case now reaches its memory budget in 0.08 s, 0.4 s under the race detector | not yet proposed |
+| `gsub` returned its input string when the result was empty: `("ab"):gsub(".", "")` returned `"ab"` | the result is the input only when no substitution happened | not yet proposed |
+| The `gsub` substitution loop takes no interpreter steps, so a short replacement was charged about 2 ticks per match for about 200 ns of work: 5×10⁶ ticks per second against 8×10⁷ for plain Lua, and only the wall budget bounded a `gsub`-heavy script | each match is charged 16 ticks on top of the matcher's steps (7×10⁷ ticks per second, measured) | not yet proposed |
 
 Before the fixes were in place the engine carried workarounds: function-valued
 VM metamethods were refused, capacity planning assumed 12 times the budget, and
@@ -246,6 +250,15 @@ call's result above `MaxCallResultBytes` is truncated before conversion (text ke
 and tail; structured data becomes a summary with a JSON preview). Converting Lua values to
 Go stops at the first entry that cannot fit and charges CPU per entry visited, so
 `json.encode` of a huge table fails fast instead of building uncharged temporaries.
+
+The size of a host result is measured without encoding it, so the measurement must
+equal what `encoding/json` would write. The bytes it writes for control characters,
+`<`, `>`, `&`, U+2028, U+2029 and invalid UTF-8 changed between Go releases: Go 1.22
+writes backspace and form feed as two-byte escapes, and Go 1.27 writes an invalid byte
+as a raw U+FFFD (3 bytes) instead of a six-byte escape. The measurer therefore reads
+those lengths from `encoding/json` when the package loads. Before, they were written
+down: the measurement was 3 bytes long for each invalid byte on Go 1.27, and 4 bytes
+long for each backspace or form feed on every release since Go 1.22.
 
 ## Guarantees and their tests
 
@@ -275,6 +288,10 @@ Go stops at the first entry that cannot fit and charges CPU per entry visited, s
 | Internal panics end the run as `engine_error`, not `host_error` | `TestInternalPanicsAreEngineErrors`, `TestFormatPWithoutArgumentIsAnError` |
 | Error text is bounded and carries no heap addresses | `TestErrorTextIsBounded` |
 | Converting a huge table fails fast | `TestConversionIsBoundedBeforeAllocating` |
+| Measured JSON size equals `encoding/json` on the toolchain that built the binary (every byte, U+2028/U+2029, cut and invalid sequences, 2000 seeded strings) | `TestQuotedLenMatchesEncodingJSONOnThisToolchain`, `TestMeasureJSONMatchesEncodingJSON` |
+| `gsub` string replacements give the same results and errors as upstream's regexp expansion | `TestGsubReplacementMatchesUpstream` |
+| `gsub` with only empty substitutions returns `""` | `TestGsubEmptyResult` |
+| `gsub` is charged CPU per match, and a CPU budget stops a `gsub` loop | `TestGsubChargesCPUPerMatch`, `TestGsubTicksPerSecondNearPlainLua` |
 | Nesting limits cannot multiply across levels; long flat scripts pass | `TestSourceGuardBoundsTotalNesting`, `TestSourceGuardAllowsLongFlatScripts` |
 
 ## Measured Behaviour
