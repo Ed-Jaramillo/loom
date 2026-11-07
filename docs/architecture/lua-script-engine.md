@@ -16,7 +16,7 @@ several) with control flow added.
 
 The engine is a thin, defensive layer over the pure-Go interpreter
 [`github.com/arnodel/golua`](https://github.com/arnodel/golua) v0.3.0 (Lua 5.5,
-Apache-2.0), vendored in `third_party/golua` with seventeen fixes: seven since merged upstream and released in v0.4.0, one still open upstream (#133) and nine not
+Apache-2.0), vendored in `third_party/golua` with eighteen fixes: seven since merged upstream and released in v0.4.0, one still open upstream (#133) and ten not
 yet proposed (see "Vendored interpreter" below). Its job is to make an untrusted script safe to run in a shared process:
 bounded in time, CPU, memory and tool calls, unable to crash or block the host, and
 unable to escape through the Lua standard library.
@@ -213,9 +213,9 @@ Building and attacking the engine (an independent adversarial review, every find
 reproduced in a separate process) turned up six defects in golua v0.3.0 that an embedder
 cannot fix safely from outside. A seventh came from CodeQL, once the vendored source was
 inside the repository, and an eighth from `go vet`. Review of the engine found six more,
-and the PR review Lua work (plan rows W6.1.2 and W6.1.3, 2026-11-06) found three in `gsub`
-(the last nine rows). All are fixed in `third_party/golua`. Of the first eight, upstream merged all but #133
-and released them in v0.4.0; #133 is still open. The last nine are not yet in the `ilsiepotamus/golua` fork either. When upstream has released every fix, the directory can be replaced by the module again.
+and the PR review Lua work (plan rows W6.1.2 to W6.1.6, 2026-11-06) found three in `gsub`
+and one in `table.concat` (the last ten rows). All are fixed in `third_party/golua`. Of the first eight, upstream merged all but #133
+and released them in v0.4.0; #133 is still open. The last ten are not yet in the `ilsiepotamus/golua` fork either. When upstream has released every fix, the directory can be replaced by the module again.
 
 | Defect in v0.3.0 (measured) | Fix | Upstream PR |
 |---|---|---|
@@ -236,6 +236,7 @@ and released them in v0.4.0; #133 is still open. The last nine are not yet in th
 | `gsub` ran a Go regexp over a string replacement at every match: about 70% of a million-match `gsub` was regexp work charged as a few ticks, and under the race detector the run took 33 times longer instead of about 10 (9.2 s against 0.28 s), so `TestBudgetsStopHostileScripts/gsub expansion` reached its 20 s race wall budget before its memory budget whenever the machine was busy | the replacement is parsed once per call; results, errors and charges are unchanged (differential test against the regexp expansion); the same case now reaches its memory budget in 0.08 s, 0.4 s under the race detector | not yet proposed |
 | `gsub` returned its input string when the result was empty: `("ab"):gsub(".", "")` returned `"ab"` | the result is the input only when no substitution happened | not yet proposed |
 | The `gsub` substitution loop takes no interpreter steps, so a short replacement was charged about 2 ticks per match for about 200 ns of work: 5×10⁶ ticks per second against 8×10⁷ for plain Lua, and only the wall budget bounded a `gsub`-heavy script | each match is charged 16 ticks on top of the matcher's steps (7×10⁷ ticks per second, measured) | not yet proposed |
+| `table.concat` grew a `strings.Builder` and charged appended bytes; the old and new buffers of each growth (and earlier ones, until collected) were alive together, so a budget-killed concat reached 3.13× its budget in process memory on linux/amd64 (2.1× to 3.1× over six runs), above `PeakMemoryOverhead` | for a table without a metatable the items are charged and measured first, in the same order and amounts, and the result is allocated once; the same bomb now grows the heap by about one piece before the memory limit fires | not yet proposed |
 
 Before the fixes were in place the engine carried workarounds: function-valued
 VM metamethods were refused, capacity planning assumed 12 times the budget, and
@@ -288,6 +289,9 @@ long for each backspace or form feed on every release since Go 1.22.
 | Internal panics end the run as `engine_error`, not `host_error` | `TestInternalPanicsAreEngineErrors`, `TestFormatPWithoutArgumentIsAnError` |
 | Error text is bounded and carries no heap addresses | `TestErrorTextIsBounded` |
 | Converting a huge table fails fast | `TestConversionIsBoundedBeforeAllocating` |
+| `table.concat` gives the same results and errors on both paths, and a budget-killed concat of a plain table allocates no result | `TestConcatPathsAgree`, `TestConcatChargesBeforeAllocating` |
+| A failed or cancelled host yields no accepted result, even when the script hides the failure | `TestFailedOrCancelledHostYieldsNoAcceptedResult`, `TestNoToolCallStartsAfterCancellation`, `TestToolLevelFailureIsDataNotAcceptance` |
+| The worst measured process memory of a budget-killed run stays within `PeakMemoryOverhead` (normal builds) | `TestMeasureMemoryHeadroom` (opt-in) |
 | Measured JSON size equals `encoding/json` on the toolchain that built the binary (every byte, U+2028/U+2029, cut and invalid sequences, 2000 seeded strings) | `TestQuotedLenMatchesEncodingJSONOnThisToolchain`, `TestMeasureJSONMatchesEncodingJSON` |
 | `gsub` string replacements give the same results and errors as upstream's regexp expansion | `TestGsubReplacementMatchesUpstream` |
 | `gsub` with only empty substitutions returns `""` | `TestGsubEmptyResult` |
@@ -304,6 +308,8 @@ Apple M-series, `CGO_ENABLED=0`, vendored golua (probes on Go 1.25.3, tests on G
 | CPU ticks per second of plain Lua | about 2×10⁸ (call-heavy code about 6×10⁷) |
 | Peak process memory of a budget-killed run, tables | 0.8× to 1.25× the budget |
 | Peak process memory of a budget-killed run, small strings and closures | 2.0× to 2.7× the budget (golua does not charge string headers or the full closure size) |
+| Same, measured 2026-11-06 at a 32 MiB budget, go1.26.5 (`TestMeasureMemoryHeadroom`, `LUASANDBOX_MEASURE=1`) | worst case closures, 2.5× to 2.6× on windows/amd64 and linux/amd64; `table.concat` was 2.1× to 3.13× on linux/amd64 before the exact-size path and is now below 0.1× |
+| Same under the race detector | process memory up to 4.5× (`table.concat`, before the fix) while heap ratios match normal builds; the race runtime changes allocation and release timing, so the factor is checked on normal builds only |
 | Go-function and nested-loop nesting | capped at 1000 levels ("stack overflow" Lua error) |
 
 `DeriveCapacity` plans for 3× (the worst measured ratio, rounded up): concurrent runs at
