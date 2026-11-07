@@ -12,19 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build fts5
+
 package main
 
 import (
+	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/sentinel/assistant"
+	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/types"
 )
+
+type stubSentinelLLM struct{}
+
+func (stubSentinelLLM) Name() string  { return "mock" }
+func (stubSentinelLLM) Model() string { return "mock-model" }
+func (stubSentinelLLM) Chat(context.Context, []types.Message, []shuttle.Tool) (*types.LLMResponse, error) {
+	return &types.LLMResponse{Content: "ok", StopReason: "end_turn"}, nil
+}
 
 func enabledSentinelConfig() *Config {
 	cfg := &Config{}
@@ -167,5 +182,109 @@ func TestRegisterYAMLBuiltinTools_PhoenixReadTools(t *testing.T) {
 		ag := agent.NewAgent(nil, nil)
 		registerYAMLBuiltinTools(ag, newCfg("phoenix_list_spans"), nil, zap.NewNop(), "  ", "agent_management", nil)
 		assert.False(t, hasTool(ag, "phoenix_list_spans"))
+	})
+}
+
+func TestServerToolFactory_PhoenixTools(t *testing.T) {
+	prev := config
+	t.Cleanup(func() { config = prev })
+
+	phoenixTools := []string{"phoenix_list_traces", "phoenix_list_spans", assistant.ToolName}
+
+	t.Run("returns all three Phoenix tools when configured", func(t *testing.T) {
+		t.Setenv("LOOM_TEST_PHOENIX_KEY", "secret")
+		config = enabledSentinelConfig()
+		factory := serverToolFactory(nil, nil, zap.NewNop(), "agent_management (test)")
+
+		for _, name := range phoenixTools {
+			tool, err := factory(name)
+			require.NoError(t, err, name)
+			require.NotNil(t, tool, name)
+			assert.Equal(t, name, tool.Name())
+		}
+
+		other, err := factory("http_request")
+		require.NoError(t, err)
+		assert.Nil(t, other, "ordinary builtin tools are left to builtin.ByName")
+	})
+
+	t.Run("declines Phoenix tools when unconfigured", func(t *testing.T) {
+		t.Setenv("LOOM_TEST_PHOENIX_KEY", "")
+		config = enabledSentinelConfig()
+		config.Sentinel.Phoenix.BaseURL = ""
+		config.Sentinel.Phoenix.Assistant.Enabled = false
+		factory := serverToolFactory(nil, nil, zap.NewNop(), "agent_management (test)")
+
+		for _, name := range phoenixTools {
+			tool, err := factory(name)
+			require.Error(t, err, name)
+			assert.Nil(t, tool, name)
+		}
+	})
+}
+
+func TestServerToolFactory_RegistryStageAgentAndToolsDisabled(t *testing.T) {
+	withViperMinimalMode(t, false, false)
+	t.Setenv("LOOM_TEST_PHOENIX_KEY", "secret")
+
+	prev := config
+	config = enabledSentinelConfig()
+	t.Cleanup(func() { config = prev })
+
+	tmpDir := t.TempDir()
+	registry, err := agent.NewRegistry(agent.RegistryConfig{
+		ConfigDir:   tmpDir,
+		DBPath:      filepath.Join(tmpDir, "test_registry.db"),
+		LLMProvider: stubSentinelLLM{},
+		Logger:      zap.NewNop(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = registry.Close() })
+
+	registry.SetServerToolFactory(serverToolFactory(registry, nil, zap.NewNop(), "agent_management (registry)"))
+
+	t.Run("registry-built stage agent gets phoenix_list_traces", func(t *testing.T) {
+		cfg := &loomv1.AgentConfig{
+			Name:         "stage-scout",
+			Description:  "Stage agent with Phoenix tools",
+			SystemPrompt: "Inspect Phoenix traces.",
+			Llm:          &loomv1.LLMConfig{MaxTokens: 4096},
+			Memory:       &loomv1.MemoryConfig{Type: "memory", MaxHistory: 20},
+			Behavior:     &loomv1.BehaviorConfig{MaxIterations: 5, TimeoutSeconds: 60},
+			Tools: &loomv1.ToolsConfig{
+				Builtin: []string{"phoenix_list_traces", "phoenix_list_spans", assistant.ToolName},
+			},
+		}
+		registry.RegisterConfig(cfg)
+
+		ag, err := registry.CreateAgent(context.Background(), "stage-scout")
+		require.NoError(t, err)
+		assert.True(t, hasTool(ag, "phoenix_list_traces"))
+		assert.True(t, hasTool(ag, "phoenix_list_spans"))
+		assert.True(t, hasTool(ag, assistant.ToolName))
+	})
+
+	t.Run("agent with tools.disabled gets no Phoenix tools", func(t *testing.T) {
+		cfg := &loomv1.AgentConfig{
+			Name:         "disabled-scout",
+			Description:  "Disabled-tools agent listing Phoenix tools",
+			SystemPrompt: "Inspect Phoenix traces.",
+			Llm:          &loomv1.LLMConfig{MaxTokens: 4096},
+			Memory:       &loomv1.MemoryConfig{Type: "memory", MaxHistory: 20},
+			Behavior:     &loomv1.BehaviorConfig{MaxIterations: 5, TimeoutSeconds: 60},
+			Tools: &loomv1.ToolsConfig{
+				Disabled: true,
+				Builtin:  []string{"phoenix_list_traces", "phoenix_list_spans", assistant.ToolName},
+			},
+		}
+		registry.RegisterConfig(cfg)
+
+		stageAg, err := registry.CreateAgent(context.Background(), "disabled-scout")
+		require.NoError(t, err)
+		assert.Empty(t, stageAg.ListTools())
+
+		servedAg := newServedAgent(cfg, nil, stubSentinelLLM{}, agent.WithName(cfg.Name))
+		registerYAMLBuiltinTools(servedAg, cfg, registry, zap.NewNop(), "  ", "agent_management", nil)
+		assert.Empty(t, servedAg.ListTools())
 	})
 }
