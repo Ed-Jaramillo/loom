@@ -113,5 +113,13 @@ func TestMeasureMemoryHeadroom(t *testing.T) {
 		})
 	}
 	t.Logf(`{"worst_ratio": %.2f, "peak_memory_overhead": %.1f}`, worst, PeakMemoryOverhead)
+	if raceEnabled {
+		// The race runtime changes allocation and release timing: process
+		// memory measured 3.8x to 4.5x for table.concat under -race against
+		// 2.0x without it, while heap ratios matched. Production binaries are
+		// not race builds, so the factor is checked on normal builds only.
+		t.Log("race build: ratios recorded, PeakMemoryOverhead not checked")
+		return
+	}
 	assert.LessOrEqual(t, worst, PeakMemoryOverhead, "DeriveCapacity's overhead factor must cover the worst measured case")
 }
