@@ -62,6 +62,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/orchestration"
 	"github.com/teradata-labs/loom/pkg/prompts"
 	"github.com/teradata-labs/loom/pkg/scheduler"
+	"github.com/teradata-labs/loom/pkg/sentinel/assistant"
 	"github.com/teradata-labs/loom/pkg/server"
 	"github.com/teradata-labs/loom/pkg/shuttle"
 	"github.com/teradata-labs/loom/pkg/shuttle/builtin"
@@ -157,6 +158,19 @@ func builtinToolsToSuppress() []string {
 	return suppressed
 }
 
+// newServedAgent applies the same tool policy when loading or reloading an
+// agent. Server tools.none keeps explicitly declared tools; per-agent
+// tools.disabled prevents every registration, including later server wiring.
+func newServedAgent(cfg *loomv1.AgentConfig, backend fabric.ExecutionBackend, provider agent.LLMProvider, opts ...agent.Option) *agent.Agent {
+	for _, name := range builtinToolsToSuppress() {
+		opts = append(opts, agent.WithoutBuiltinTool(name))
+	}
+	if cfg.GetTools().GetDisabled() {
+		opts = append(opts, agent.WithoutTools())
+	}
+	return agent.NewAgent(backend, provider, opts...)
+}
+
 // registerYAMLBuiltinTools registers tools declared in cfg.Tools.Builtin onto
 // ag. Single source of truth for tool-name → registration-path policy, used by
 // both the static loader (cold start) and the agent-config hot-reload watcher.
@@ -193,8 +207,9 @@ func registerYAMLBuiltinTools(
 	logger *zap.Logger,
 	indent string,
 	agentManagementLogTag string,
+	promptRegistry prompts.PromptRegistry,
 ) {
-	if cfg.Tools == nil || len(cfg.Tools.Builtin) == 0 {
+	if cfg.GetTools().GetDisabled() || cfg.Tools == nil || len(cfg.Tools.Builtin) == 0 {
 		return
 	}
 
@@ -244,18 +259,15 @@ func registerYAMLBuiltinTools(
 			continue
 		}
 
-		var tool shuttle.Tool
-		if toolName == "agent_management" && registry != nil {
-			hook := func(skillName, filePath string) {
-				reloaded, failed := registry.ReloadAllSkillRouters(context.Background())
-				logger.Info(agentManagementLogTag+": skill write triggered router reload",
-					zap.String("skill", skillName),
-					zap.String("file", filePath),
-					zap.Int("reloaded", reloaded),
-					zap.Int("failed", failed))
-			}
-			tool = builtin.NewAgentManagementTool(builtin.WithSkillWriteHook(hook))
-		} else {
+		// Tools that need server wiring come from newServerBuiltTool, the
+		// constructor registry-built agents use too (serverToolFactory). A
+		// configuration error is logged and the YAML mention skipped.
+		tool, err := newServerBuiltTool(toolName, registry, promptRegistry, logger, agentManagementLogTag)
+		if err != nil {
+			logger.Warn(indent+"  "+toolName+" not registered", zap.Error(err))
+			continue
+		}
+		if tool == nil {
 			tool = builtin.ByName(toolName)
 		}
 		if tool != nil {
@@ -264,6 +276,45 @@ func registerYAMLBuiltinTools(
 		} else {
 			logger.Warn(indent+"  Unknown builtin tool", zap.String("name", toolName))
 		}
+	}
+}
+
+// newServerBuiltTool builds the tools.builtin entries that need server wiring
+// and so cannot come from builtin.ByName as declared: phoenix_list_traces,
+// phoenix_list_spans, ask_phoenix_assistant, and agent_management, whose
+// skill-write hook reloads the registry's skill routers. It returns (nil, nil)
+// for any other name, and an error when it builds the name but cannot
+// configure it. The serve paths (registerYAMLBuiltinTools) and registry-built
+// agents (serverToolFactory) both go through it so they cannot drift.
+func newServerBuiltTool(name string, registry *agent.Registry, promptRegistry prompts.PromptRegistry, logger *zap.Logger, agentManagementLogTag string) (shuttle.Tool, error) {
+	switch {
+	case isPhoenixReadTool(name):
+		// Read-only Phoenix tools; need only sentinel.phoenix.base_url and the key.
+		return newPhoenixReadTool(name, config)
+	case name == assistant.ToolName:
+		// Needs the server's Phoenix client; built from sentinel.phoenix.
+		return newPhoenixAssistantTool(config, promptRegistry, logger)
+	case name == "agent_management" && registry != nil:
+		hook := func(skillName, filePath string) {
+			reloaded, failed := registry.ReloadAllSkillRouters(context.Background())
+			logger.Info(agentManagementLogTag+": skill write triggered router reload",
+				zap.String("skill", skillName),
+				zap.String("file", filePath),
+				zap.Int("reloaded", reloaded),
+				zap.Int("failed", failed))
+		}
+		return builtin.NewAgentManagementTool(builtin.WithSkillWriteHook(hook)), nil
+	default:
+		return nil, nil
+	}
+}
+
+// serverToolFactory adapts newServerBuiltTool for agent.Registry, so the
+// agents the registry builds (workflow stages, RPC-created agents) get the
+// same server-built tools as the agents looms serve loads at boot.
+func serverToolFactory(registry *agent.Registry, promptRegistry prompts.PromptRegistry, logger *zap.Logger, agentManagementLogTag string) agent.ServerToolFactory {
+	return func(name string) (shuttle.Tool, error) {
+		return newServerBuiltTool(name, registry, promptRegistry, logger, agentManagementLogTag)
 	}
 }
 
@@ -942,6 +993,27 @@ func getDefaultModelForProvider(cfg *Config) string {
 	}
 }
 
+// agentLLMProviderFor returns the provider an agent's own llm block names, or
+// serverDefault when the agent has none. Startup and hot reload both use it, so
+// a model change in an agent's YAML takes effect without a restart.
+func agentLLMProviderFor(agentLLM *loomv1.LLMConfig, serverDefault agent.LLMProvider, config *Config, logger *zap.Logger) (agent.LLMProvider, error) {
+	if agentLLM == nil || agentLLM.Provider == "" {
+		logger.Info("    Using server default LLM")
+		return serverDefault, nil
+	}
+	logger.Info("    Agent has custom LLM configuration",
+		zap.String("provider", agentLLM.Provider),
+		zap.String("model", agentLLM.Model))
+	p, err := createLLMProviderFromProtoConfig(agentLLM, config, logger)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("    Using custom LLM",
+		zap.String("provider", agentLLM.Provider),
+		zap.String("model", agentLLM.Model))
+	return p, nil
+}
+
 // createLLMProviderFromProtoConfig creates an LLM provider from proto LLMConfig.
 // Uses server config for credentials and agent config for provider/model overrides.
 func createLLMProviderFromProtoConfig(protoConfig *loomv1.LLMConfig, serverConfig *Config, logger *zap.Logger) (agent.LLMProvider, error) {
@@ -1335,6 +1407,7 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	applyOTLPEnvOverride(&config.Observability, logger)
 
+	observability.SetPreviewMaxChars(config.Observability.PreviewMaxChars)
 	if config.Observability.Enabled {
 		mode := config.Observability.Mode
 		if mode == "" {
@@ -2016,6 +2089,10 @@ func runServe(cmd *cobra.Command, args []string) {
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
 	} else {
+		// Agents the registry builds (workflow stages, RPC-created agents)
+		// get the tools only the server can wire, as the agents loaded at
+		// boot do. Installed before any agent is built.
+		registry.SetServerToolFactory(serverToolFactory(registry, promptRegistry, logger, "agent_management (registry)"))
 		ctx := context.Background()
 		if err := registry.LoadAgents(ctx); err != nil {
 			logger.Warn("Failed to load agents from registry", zap.Error(err))
@@ -2170,15 +2247,6 @@ func runServe(cmd *cobra.Command, args []string) {
 					}
 				}
 
-				// Tool-surface gating. tools.minimal hides graph_memory + task_board
-				// (the two agent-side progressive-disclosure tools that previously
-				// over-coupled to subsystem wiring). tools.none additionally hides
-				// the other progressive-disclosure tools so the LLM only sees what
-				// the YAML explicitly declared.
-				for _, name := range builtinToolsToSuppress() {
-					agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
-				}
-
 				// Add PermissionChecker if configured
 				if permissionChecker != nil {
 					agentOpts = append(agentOpts, agent.WithPermissionChecker(permissionChecker))
@@ -2191,30 +2259,16 @@ func runServe(cmd *cobra.Command, args []string) {
 				agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
 				agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
 
-				// Determine LLM provider for this agent
-				// If agent has specific LLM config, use it; otherwise use server default
-				agentLLMProvider := llmProvider
-				if cfg.Llm != nil && cfg.Llm.Provider != "" {
-					logger.Info("    Agent has custom LLM configuration",
-						zap.String("provider", cfg.Llm.Provider),
-						zap.String("model", cfg.Llm.Model))
-					customLLM, err := createLLMProviderFromProtoConfig(cfg.Llm, config, logger)
-					if err != nil && !customLLMFallbackAllowed(cfg.Llm.Provider) {
-						skipAgentForUnbuildableLLM(logger, cfg.Name, "llm", cfg.Llm, backend, err)
-						continue
-					}
-					if err != nil {
-						logger.Warn("    Failed to create custom LLM provider, using server default",
-							zap.Error(err))
-						// Fall back to server default LLM
-					} else {
-						agentLLMProvider = customLLM
-						logger.Info("    Using custom LLM",
-							zap.String("provider", cfg.Llm.Provider),
-							zap.String("model", cfg.Llm.Model))
-					}
-				} else {
-					logger.Info("    Using server default LLM")
+				// The agent's own llm block if it has one, else the server default.
+				agentLLMProvider, err := agentLLMProviderFor(cfg.Llm, llmProvider, config, logger)
+				if err != nil && cfg.Llm != nil && !customLLMFallbackAllowed(cfg.Llm.Provider) {
+					skipAgentForUnbuildableLLM(logger, cfg.Name, "llm", cfg.Llm, backend, err)
+					continue
+				}
+				if err != nil {
+					logger.Warn("    Failed to create custom LLM provider, using server default",
+						zap.Error(err))
+					agentLLMProvider = llmProvider
 				}
 
 				// Wrap LLM provider with instrumentation for observability
@@ -2294,12 +2348,12 @@ func runServe(cmd *cobra.Command, args []string) {
 					}
 				}
 
-				ag := agent.NewAgent(backend, agentLLMProvider, agentOpts...)
+				ag := newServedAgent(cfg, backend, agentLLMProvider, agentOpts...)
 
 				// Always register shell_execute and workspace for all agents,
 				// unless tools.minimal=true (--minimal-tools) is set, in which
 				// case the agent only sees what its YAML declares.
-				if !toolsMinimalActive() {
+				if !toolsMinimalActive() && !cfg.GetTools().GetDisabled() {
 					var shellTool shuttle.Tool
 					if cfg.Name == "weaver" {
 						weaverBaseDir := filepath.Join(loomDataDir, "examples", "reference")
@@ -2321,7 +2375,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// Register builtin tools declared in YAML. Shared with the
 				// hot-reload path via registerYAMLBuiltinTools so the two
 				// paths cannot drift.
-				registerYAMLBuiltinTools(ag, cfg, registry, logger, "    ", "agent_management")
+				registerYAMLBuiltinTools(ag, cfg, registry, logger, "    ", "agent_management", promptRegistry)
 				registerLuaTools(ag, cfg, luaRT, logger, "    ")
 
 				// Register contact_human tool with the shared HITL store (if listed in builtin tools)
@@ -3488,11 +3542,6 @@ func runServe(cmd *cobra.Command, args []string) {
 				}
 			}
 
-			// Tool-surface gating — see builtinToolsToSuppress() for policy.
-			for _, name := range builtinToolsToSuppress() {
-				agentOpts = append(agentOpts, agent.WithoutBuiltinTool(name))
-			}
-
 			// Add PermissionChecker if configured
 			if permissionChecker != nil {
 				agentOpts = append(agentOpts, agent.WithPermissionChecker(permissionChecker))
@@ -3505,9 +3554,17 @@ func runServe(cmd *cobra.Command, args []string) {
 			agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
 			agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
 
-			// Wrap LLM provider with instrumentation for observability
+			// The agent's own llm block if it has one, else the server default,
+			// as at startup: a model change in the YAML takes effect on reload.
+			// A reload-local variable keeps the shared llmProvider unwrapped:
+			// assigning the wrapper back to it made every later reload and
+			// every later use of llmProvider see another wrapper.
+			reloadLLM, err := agentLLMProviderFor(agentConfig.Llm, llmProvider, config, logger)
+			if err != nil {
+				return fmt.Errorf("agent %s: build LLM provider: %w", name, err)
+			}
 			if tracer != nil {
-				llmProvider = llm.NewInstrumentedProvider(llmProvider, tracer)
+				reloadLLM = llm.NewInstrumentedProvider(reloadLLM, tracer)
 			}
 
 			// Wire per-role LLMs if declared in YAML (mirrors the cold-start path).
@@ -3568,7 +3625,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 
 			// Create new agent
-			newAgent := agent.NewAgent(backend, llmProvider, agentOpts...)
+			newAgent := newServedAgent(agentConfig, backend, reloadLLM, agentOpts...)
 
 			// Wire pattern effectiveness tracker for metrics collection
 			if patternTracker != nil {
@@ -3585,7 +3642,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// Always register shell_execute and workspace for all agents,
 			// unless tools.minimal=true (--minimal-tools) is set, in which
 			// case the agent only sees what its YAML declares.
-			if !toolsMinimalActive() {
+			if !toolsMinimalActive() && !agentConfig.GetTools().GetDisabled() {
 				var shellTool shuttle.Tool
 				if agentConfig.Name == "weaver" {
 					weaverBaseDir := filepath.Join(loomDataDir, "examples", "reference")
@@ -3609,7 +3666,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// cannot drift — this previously short-circuited unconditionally
 			// on toolName=="shell_execute" and silently dropped YAML-declared
 			// shell_execute on hot reload under tools.minimal/none.
-			registerYAMLBuiltinTools(newAgent, agentConfig, registry, logger, "  ", "agent_management (reload)")
+			registerYAMLBuiltinTools(newAgent, agentConfig, registry, logger, "  ", "agent_management (reload)", promptRegistry)
 			registerLuaTools(newAgent, agentConfig, luaRT, logger, "  ")
 
 			// Register contact_human tool with shared HITL store (if listed in builtin tools)
@@ -3768,11 +3825,50 @@ func runServe(cmd *cobra.Command, args []string) {
 		preflightCtx, preflightCancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer preflightCancel()
 
-		if err := server.ValidateProviders(preflightCtx, agents); err != nil {
+		failures, err := server.CheckProviders(preflightCtx, agents)
+		if err != nil {
 			logger.Fatal("LLM provider preflight check failed", zap.Error(err))
-		} else {
+		}
+		failedAgents := server.AgentsFailingPreflight(failures)
+		switch {
+		case len(failures) == 0:
 			logger.Info("All LLM provider preflight checks passed",
 				zap.Int("agents_checked", len(agents)))
+		case len(failedAgents) == len(agents):
+			// Nothing could serve a request: most likely the server's own
+			// credentials or default model are wrong.
+			logger.Fatal("LLM provider preflight check failed",
+				zap.Error(server.ValidateProviders(preflightCtx, agents)))
+		default:
+			// One agent's bad model must not take the others down. Remove the
+			// failing agents from the server; fixing an agent's YAML re-adds
+			// it through hot reload.
+			for _, f := range failures {
+				logger.Error("LLM provider preflight check failed; disabling the agents that use it",
+					zap.String("provider", f.Provider),
+					zap.Strings("agents", f.AgentIDs),
+					zap.Error(f.Err))
+			}
+			for _, id := range failedAgents {
+				name, serverID := id, id
+				if ag, ok := agents[id]; ok {
+					if ag.GetName() != "" {
+						name = ag.GetName()
+					}
+					if ag.GetID() != "" {
+						serverID = ag.GetID() // the server keys agents by their GUID
+					}
+				}
+				if rmErr := loomService.RemoveAgent(serverID); rmErr != nil {
+					logger.Warn("Failed to disable agent", zap.String("agent", name), zap.Error(rmErr))
+					continue
+				}
+				logger.Error("Agent disabled until its LLM config is fixed",
+					zap.String("agent", name), zap.String("id", id))
+			}
+			logger.Info("LLM provider preflight checks passed for the other agents",
+				zap.Int("agents_serving", len(agents)-len(failedAgents)),
+				zap.Int("agents_disabled", len(failedAgents)))
 		}
 	}
 

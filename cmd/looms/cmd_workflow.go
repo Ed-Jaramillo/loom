@@ -895,6 +895,7 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 	var tracer observability.Tracer
 
 	applyOTLPEnvOverride(&config.Observability, logger)
+	observability.SetPreviewMaxChars(config.Observability.PreviewMaxChars)
 
 	if config.Observability.Enabled {
 		mode := config.Observability.Mode
@@ -1075,6 +1076,8 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 			registry.SetDecisionShadowStore(dsp.DecisionShadowStore())
 		}
 	}
+	// Stage agents get the server-built tools as under looms serve.
+	registry.SetServerToolFactory(serverToolFactory(registry, nil, logger, "agent_management (workflow)"))
 
 	// Initialize MessageBus and SharedMemory for workflow communication
 	// This enables autonomous agent coordination in iterative workflows
