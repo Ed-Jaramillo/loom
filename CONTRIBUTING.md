@@ -140,6 +140,16 @@ git commit -m "feat(scope): add new feature"
 
 See [Commit Message Convention](#commit-message-convention) below.
 
+**Every commit must be signed.** The `main` and `develop` rulesets enforce `required_signatures`, so unverified commits cannot be merged. Configure signing once per clone:
+
+```bash
+git config user.signingkey <KEYID>
+git config commit.gpgsign true
+git config tag.gpgsign true
+```
+
+Add the matching public key to your GitHub account (Settings > SSH and GPG keys) and make sure the commit email is one of that account's verified emails. Never bypass signing (`--no-gpg-sign`, `-c commit.gpgsign=false`). Check with `git log --show-signature -1`.
+
 ### 5. Push and Create Pull Request
 
 ```bash

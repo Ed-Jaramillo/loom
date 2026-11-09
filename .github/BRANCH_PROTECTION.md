@@ -90,11 +90,11 @@ Select all checks from `.github/workflows/ci.yml`:
 
 #### 4. Require Signed Commits
 
-⚠️ **Optional but Recommended**: Require signed commits
+✅ **Required**: Require signed commits (`required_signatures` is active in the `main` and `develop` rulesets)
 
 **Purpose**: Verifies commit authenticity via GPG signatures.
 
-**Note**: Requires contributors to set up GPG signing. May be too restrictive for open-source projects. Recommended for enterprise/internal projects.
+**Note**: Contributors must set up commit signing; see [CONTRIBUTING.md](../CONTRIBUTING.md#4-commit-changes). Agent/automation sessions must sign with the contributor's own key and must not skip signing.
 
 ---
 
@@ -189,7 +189,7 @@ require_status_checks:
     - All CI Checks Passed
 
 require_conversation_resolution: true
-require_signed_commits: false  # Optional
+require_signed_commits: true
 require_linear_history: true
 enforce_admins: true  # CRITICAL
 restrictions:
