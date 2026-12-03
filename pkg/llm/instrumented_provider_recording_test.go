@@ -83,7 +83,7 @@ func TestInstrumentedProvider_NoPreviewWorkWhenNotRecording(t *testing.T) {
 			calls.Store(0)
 			tracer := newMockTracer()
 			call(t, tracer)
-			assert.EqualValues(t, 3, calls.Load(), "message, response and thinking previews")
+			assert.EqualValues(t, 4, calls.Load(), "message, input, response and thinking previews")
 
 			require.Len(t, tracer.spans, 1)
 			span := tracer.spans[0]
