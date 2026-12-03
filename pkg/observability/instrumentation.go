@@ -163,6 +163,19 @@ const (
 	AttrLLMTemperature = "llm.temperature"
 	AttrLLMMaxTokens   = "llm.max_tokens" // #nosec G101 -- not a credential, just attribute name
 
+	// AttrLLMTokensInputIncludesCache declares how a span's llm.tokens.input
+	// relates to its cache buckets (llm.tokens.cache_read / cache_write).
+	// false: the input count excludes them, and a bucket the span does not set
+	// separated no tokens. true: the input count already includes cached
+	// input. The OTLP exporter derives cache-inclusive prompt totals only from
+	// a span that declares this; it never infers it from the numbers.
+	//
+	// The key has no "token" segment on purpose. Credential redaction
+	// (classifyCredentialKey, isCredentialPair) keeps a token-counter key such
+	// as llm.tokens.* only when its value is a whole number, so this boolean
+	// under llm.tokens.* would be dropped as a possible secret before export.
+	AttrLLMTokensInputIncludesCache = "llm.input_includes_cache" // #nosec G101 -- attribute key name, not a credential
+
 	// Streaming attributes
 	AttrLLMStreaming  = "llm.streaming"
 	AttrLLMTTFT       = "llm.ttft_ms"
