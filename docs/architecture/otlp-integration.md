@@ -102,8 +102,9 @@ pkg/observability/otel_test.go    ✅  Unit tests, including exported parent lin
 cmd/looms/config.go               ✅  OTLPEndpoint / OTLPHeaders fields on ObservabilityConfig
 cmd/looms/cmd_serve.go            ✅  case "otel": branch in tracer switch
 pkg/observability/auto_select.go  ✅  TracerModeOTel constant + env-aware selection
-pkg/agent/agent.go                ✅  prompt and completion previews bounded to 200 runes
-pkg/llm/instrumented_provider.go  ✅  prompt and completion previews bounded to 200 runes
+pkg/agent/agent.go                ✅  agent.chat prompt and completion previews bounded to 200 runes
+pkg/agent/tool_span.go            ✅  tool span input.value / output.value, redacted and bounded (RedactPreviewWhole)
+pkg/llm/instrumented_provider.go  ✅  LLM span previews, input.value and tool-call output.value, redacted and bounded (RedactPreview)
 ```
 
 ### Key Insight: SpanExporter Already Exists
@@ -495,7 +496,10 @@ Loom attribute keys (`pkg/observability/instrumentation.go`, `pkg/llm/instrument
 | `llm.tokens.input_includes_cache` | `loom.llm.tokens.input_includes_cache` | declares the input semantics; read by the exporter |
 | `llm.cost.usd` | `gen_ai.usage.cost` (LLM spans) | also derives `llm.cost.total`; `loom.llm.cost.usd` when the call is unpriced and not estimated |
 | `llm.cost_unpriced`, `llm.cost_estimated` | `loom.llm.cost_unpriced`, `loom.llm.cost_estimated` | cost provenance set by the client; read by the exporter |
-| `message.preview`, `response.preview` | `gen_ai.prompt`, `gen_ai.completion` | Opik's Input/Output columns; also derive `input.value`, `output.value` |
+| `message.preview`, `response.preview` | `gen_ai.prompt`, `gen_ai.completion` | Opik's Input/Output columns; also derive `input.value`, `output.value` where the span does not set them |
+| `input.value`, `output.value`, `input.mime_type` | unchanged | set explicitly on `llm.completion` and `agent.tool_execution` spans; see [LLM and tool span content](#llm-and-tool-span-content) |
+| `gen_ai.operation.name`, `gen_ai.tool.call.id` | unchanged | `execute_tool` and the call ID on `agent.tool_execution` spans |
+| `success`, `execution_time_ms` (tool spans) | `loom.success` (bool), `loom.execution_time_ms` (int) | exported as strings before #645; see the migration note below |
 | `tool.name` | `gen_ai.tool.name` and `tool.name` | `tool.name` is the OpenInference key naming a TOOL span's tool |
 | `mcp.tool.name`, `mcp.tool.args` | `gen_ai.tool.name`, `gen_ai.tool.call.arguments` | |
 | `mcp.server.name`, `mcp.server.version` | `server.address`, `server.version` | OTel RPC semconv |
@@ -1074,9 +1078,9 @@ Two producers still truncate before export and can leave such a fragment:
 attributes in `pkg/orchestration` (`pipeline.initial_prompt`,
 `fork_join.prompt`, `swarm.question`, `conditional.condition_prompt`, 100
 bytes). Redacting them at record time would also change what the Hawk and
-embedded tracers store, so they are not changed here. The planned
-input/output instrumentation in
-[#645](https://github.com/teradata-labs/loom/issues/645) will use the helpers.
+embedded tracers store, so they are not changed here. The LLM and tool span input/output content
+([#645](https://github.com/teradata-labs/loom/issues/645), see
+[LLM and tool span content](#llm-and-tool-span-content)) uses the helpers.
 
 Redaction runs every credential and PII pattern over the window, so the
 agent and LLM call sites build no preview for a span from a tracer that
@@ -1103,6 +1107,65 @@ drops spans: `Span.IsRecording()` is false only for nil spans and spans from
   10,000 spans per trace are kept; the root span reports any others in
   `loom.trace.spans_dropped`. Reloading persisted traces is tracked in
   [#649](https://github.com/teradata-labs/loom/issues/649).
+
+### LLM and tool span content
+
+`llm.completion` spans (`Chat` and `ChatStream` in
+`pkg/llm/instrumented_provider.go`):
+
+- `input.value` is the input the model has not seen yet: the non-system
+  messages after the last assistant message. A lone user message is its text;
+  several messages, or a message that is not from the user (a tool result),
+  are one `role: text` line each. System messages (system prompt, session
+  context, memory added for the turn) are left out wherever they appear. A
+  call with no new input sets `input.value` to an empty string, so the
+  exporter does not derive it from a stale `message.preview`.
+- `output.value` is set for a response that calls tools: its text, then one
+  `name(arguments as JSON)` line per call. A text-only response sets no
+  `output.value`; the exporter derives it from `response.preview`.
+- `message.preview` and `response.preview` are still set.
+
+`agent.tool_execution` spans (`pkg/agent/tool_span.go`):
+
+- `input.value` is the call's arguments as JSON with sorted keys.
+  `input.mime_type` is `application/json` only when the redacted arguments are
+  whole and pass `json.Valid`: a truncated value, or one the redactor cut
+  at an unterminated credential, is not marked as JSON.
+- `output.value` is the result data (a string as it is, anything else as
+  JSON), `error: <code>: <message>` for a failed result with a structured
+  error, or `error: <message>` for a Go error that reaches settlement. The
+  tool executor turns most tool errors into a structured `execution_failed`
+  result. A failure without a structured error shows its data; no code is
+  invented. A nil result without an error, or a result without data, sets no
+  `output.value`.
+- `tool.name`, `gen_ai.operation.name` = `execute_tool`, and
+  `gen_ai.tool.call.id` when the call ID is not empty.
+- `success` is a bool and `execution_time_ms` an integer. All settlement
+  paths set them: a normal call, a failed call, and a call whose intent could
+  not be recorded.
+
+Bounds and redaction:
+
+- Every value above goes through `RedactPreview` / `RedactPreviewWhole`:
+  credentials and PII are redacted in the first 4,096 runes, then up to 200
+  redacted runes are kept, plus `…` when the value was longer.
+- Pattern redaction does not find every secret: an opaque value under a key
+  that does not name a credential is exported as it is.
+- A value that cannot be encoded as JSON is not exported. The span gets an
+  `llm.preview.omitted` or `tool.preview.omitted` event that names the
+  attribute (and, on LLM spans, the tool); the event carries no content.
+
+Cost: none of these previews is built for a span that is not exported
+(`Span.IsRecording()` is false for `NoOpTracer` spans). For an exported span,
+encoding tool arguments and results as JSON and joining LLM messages
+processes the whole value before the 4,096-rune redaction window applies; the
+exported preview is still bounded.
+
+Migration: on tool spans `success` changed from the strings `"true"` /
+`"false"` to a bool, and `execution_time_ms` from a decimal string to an
+integer. OTLP exports them as `loom.success` (bool) and
+`loom.execution_time_ms` (int). A dashboard or query that compares them with
+strings must compare with the typed values. Other attributes are unchanged.
 
 ### Transport Security
 
