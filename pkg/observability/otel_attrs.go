@@ -274,6 +274,12 @@ func exportAttributes(spanName string, attrs map[string]interface{}) ([]attribut
 		if isLLM && (k == attrLoomTokensInput || k == attrLoomTokensTotal) {
 			continue // normalized below
 		}
+		if isLLM && k == attrLoomCostUSD && costUnknown(attrs) {
+			// An unpriced call's 0 means "unknown": keep the raw value under
+			// loom., next to loom.llm.cost_unpriced, not as gen_ai.usage.cost.
+			e.put(loomAttrPrefix+k, v, false)
+			continue
+		}
 		if k == AttrLLMProvider {
 			v = normalizeGenAISystem(v)
 		}
@@ -322,7 +328,9 @@ func exportAttributes(spanName string, attrs map[string]interface{}) ([]attribut
 // then from the normalized Loom counters. A total is derived only when prompt
 // and completion are both known, from the values just chosen, so only derived
 // counts are guaranteed to equal the component arithmetic. Missing counts and
-// cost are omitted, never exported as zero.
+// cost are omitted, never exported as zero. A cost the client could not price
+// (costUnknown) is treated as missing: no llm.cost.total, and llm.cost.usd
+// exports as loom.llm.cost.usd instead of gen_ai.usage.cost.
 func exportLLMUsage(e *attrExport, attrs map[string]interface{}) {
 	input, inputKnown := normalizedInputTokens(attrs)
 	if inputKnown {
@@ -369,9 +377,22 @@ func exportLLMUsage(e *attrExport, attrs map[string]interface{}) {
 	if n, ok := firstInt64(attrs, attrLoomTokensCacheWrite, attrGenAICacheWrite); ok {
 		e.derive(attrOITokenCacheWrite, n)
 	}
-	if cost, ok := attrFloat64(attrs, attrLoomCostUSD); ok {
+	if cost, ok := attrFloat64(attrs, attrLoomCostUSD); ok && !costUnknown(attrs) {
 		e.derive(attrOICostTotal, cost)
 	}
+}
+
+// costUnknown reports whether the span's llm.cost.usd is not a known cost: the
+// client could not price the call (llm.cost_unpriced) and did not price it at
+// an estimated rate either (llm.cost_estimated). Such a client sets
+// llm.cost.usd to 0, which means "unknown", not "free", so it must not become
+// llm.cost.total or gen_ai.usage.cost. An estimated cost is a cost and is
+// exported, with llm.cost_estimated next to it. A known 0 (no flag) is
+// exported as 0.
+func costUnknown(attrs map[string]interface{}) bool {
+	unpriced, _ := attrs[AttrLLMCostUnpriced].(bool)
+	estimated, _ := attrs[AttrLLMCostEstimated].(bool)
+	return unpriced && !estimated
 }
 
 // normalizedInputTokens returns the span's prompt total including cached

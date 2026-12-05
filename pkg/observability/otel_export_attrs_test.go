@@ -15,6 +15,7 @@ package observability
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -616,5 +617,98 @@ func TestCacheDeclarationSurvivesCredentialRedaction(t *testing.T) {
 		}
 		wantInt(t, got, "llm.token_count.prompt", 1840)
 		wantInt(t, got, "gen_ai.usage.input_tokens", 1840)
+	}
+}
+
+// TestExportAttributesCostProvenance checks that a cost the client could not
+// price is not exported as free usage. A client sets llm.cost_unpriced (and
+// llm.cost_estimated when it priced the call at an estimated rate); with
+// llm.cost_unpriced and no estimate, llm.cost.usd is 0 and means "unknown".
+// Each case runs with redaction off and on, as EndSpan does.
+func TestExportAttributesCostProvenance(t *testing.T) {
+	type wantCost struct {
+		present bool
+		value   float64
+	}
+	cases := []struct {
+		name      string
+		attrs     map[string]interface{}
+		costTotal wantCost // llm.cost.total
+		genAICost wantCost // gen_ai.usage.cost
+		rawCost   wantCost // loom.llm.cost.usd
+		flags     map[string]bool
+	}{
+		{
+			name:      "known positive cost",
+			attrs:     map[string]interface{}{"llm.cost.usd": 0.0123},
+			costTotal: wantCost{true, 0.0123},
+			genAICost: wantCost{true, 0.0123},
+		},
+		{
+			name:      "known zero cost",
+			attrs:     map[string]interface{}{"llm.cost.usd": 0.0},
+			costTotal: wantCost{true, 0},
+			genAICost: wantCost{true, 0},
+		},
+		{
+			name:    "unknown pricing is not zero",
+			attrs:   map[string]interface{}{"llm.cost.usd": 0.0, AttrLLMCostUnpriced: true},
+			rawCost: wantCost{true, 0},
+			flags:   map[string]bool{"loom.llm.cost_unpriced": true},
+		},
+		{
+			name:      "estimated cost is kept with its metadata",
+			attrs:     map[string]interface{}{"llm.cost.usd": 0.004, AttrLLMCostUnpriced: true, AttrLLMCostEstimated: true},
+			costTotal: wantCost{true, 0.004},
+			genAICost: wantCost{true, 0.004},
+			flags:     map[string]bool{"loom.llm.cost_unpriced": true, "loom.llm.cost_estimated": true},
+		},
+		{
+			name:      "explicit llm.cost.total wins over unknown pricing",
+			attrs:     map[string]interface{}{"llm.cost.usd": 0.0, AttrLLMCostUnpriced: true, "llm.cost.total": 0.5},
+			costTotal: wantCost{true, 0.5},
+			rawCost:   wantCost{true, 0},
+		},
+		{
+			name:      "explicit gen_ai.usage.cost wins over unknown pricing",
+			attrs:     map[string]interface{}{"llm.cost.usd": 0.0, AttrLLMCostUnpriced: true, "gen_ai.usage.cost": 0.25},
+			genAICost: wantCost{true, 0.25},
+			rawCost:   wantCost{true, 0},
+		},
+	}
+	check := func(t *testing.T, got map[string]attribute.Value, key string, want wantCost) {
+		t.Helper()
+		v, ok := got[key]
+		if ok != want.present {
+			t.Errorf("%s present = %v (%s), want %v", key, ok, v.String(), want.present)
+			return
+		}
+		if ok && (v.Type() != attribute.FLOAT64 || v.AsFloat64() != want.value) {
+			t.Errorf("%s = %s (%s), want %v", key, v.String(), v.Type(), want.value)
+		}
+	}
+	for _, privacy := range []PrivacyConfig{{}, {RedactCredentials: true, RedactPII: true}} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/redact=%v", tc.name, privacy.RedactCredentials), func(t *testing.T) {
+				span := &Span{Name: SpanLLMCompletion, Attributes: tc.attrs}
+				redacted := redactOTelSpan(span, privacy)
+				attrs, invalid := exportAttributes(redacted.Name, redacted.Attributes)
+				if len(invalid) != 0 {
+					t.Fatalf("invalid attributes: %v", invalid)
+				}
+				got := make(map[string]attribute.Value, len(attrs))
+				for _, kv := range attrs {
+					got[string(kv.Key)] = kv.Value
+				}
+				check(t, got, "llm.cost.total", tc.costTotal)
+				check(t, got, "gen_ai.usage.cost", tc.genAICost)
+				check(t, got, "loom.llm.cost.usd", tc.rawCost)
+				for k, want := range tc.flags {
+					if v := got[k]; v.Type() != attribute.BOOL || v.AsBool() != want {
+						t.Errorf("%s = %s, want %v", k, v.String(), want)
+					}
+				}
+			})
+		}
 	}
 }
