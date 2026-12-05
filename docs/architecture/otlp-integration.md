@@ -493,7 +493,8 @@ Loom attribute keys (`pkg/observability/instrumentation.go`, `pkg/llm/instrument
 | `llm.tokens.cache_write` | `gen_ai.usage.cache_write.input_tokens` (LLM spans) | |
 | `llm.tokens.total` | `gen_ai.usage.total_tokens` (LLM spans) | recomputed as normalized input + output; a compatibility key the pinned registry does not define. `loom.llm.tokens.total` when not computable |
 | `llm.tokens.input_includes_cache` | `loom.llm.tokens.input_includes_cache` | declares the input semantics; read by the exporter |
-| `llm.cost.usd` | `gen_ai.usage.cost` (LLM spans) | also derives `llm.cost.total` |
+| `llm.cost.usd` | `gen_ai.usage.cost` (LLM spans) | also derives `llm.cost.total`; `loom.llm.cost.usd` when the call is unpriced and not estimated |
+| `llm.cost_unpriced`, `llm.cost_estimated` | `loom.llm.cost_unpriced`, `loom.llm.cost_estimated` | cost provenance set by the client; read by the exporter |
 | `message.preview`, `response.preview` | `gen_ai.prompt`, `gen_ai.completion` | Opik's Input/Output columns; also derive `input.value`, `output.value` |
 | `tool.name` | `gen_ai.tool.name` and `tool.name` | `tool.name` is the OpenInference key naming a TOOL span's tool |
 | `mcp.tool.name`, `mcp.tool.args` | `gen_ai.tool.name`, `gen_ai.tool.call.arguments` | |
@@ -668,10 +669,20 @@ The pinned GenAI registry defines `gen_ai.usage.input_tokens` as the prompt tota
 - **Completion** (`llm.token_count.completion`): explicit value, else explicit `gen_ai.usage.output_tokens`, else `llm.tokens.output`.
 - **Total** (`llm.token_count.total`): explicit value; else prompt + completion when both are known, using the values chosen above.
 - **Cache details** (`llm.token_count.prompt_details.cache_read` / `.cache_write`): the reported bucket values.
-- **Cost** (`llm.cost.total`): explicit value, else `llm.cost.usd`.
+- **Cost** (`llm.cost.total`): explicit value, else `llm.cost.usd` when the cost is known (see "Unknown cost" below).
 - `gen_ai.usage.total_tokens` is recomputed the same way from the `gen_ai.usage.input_tokens` and `.output_tokens` values.
 
 **Missing versus zero**: a count or cost that is not reported is omitted, never exported as `0`. An explicitly reported `0` is exported.
+
+**Unknown cost**: `types.Usage.CostUSD` is a plain number, so a client that cannot price a call still reports `0`. A client that knows this sets `llm.cost_unpriced` on the span, and `llm.cost_estimated` as well when it priced the call at an estimated rate (the median rate of the same creator's catalog models).
+
+| Span | `llm.cost.total` | `gen_ai.usage.cost` |
+|---|---|---|
+| `llm.cost.usd`, no flag | the value (a known `0` stays `0`) | the value |
+| `llm.cost.usd` + `llm.cost_unpriced` + `llm.cost_estimated` | the estimate | the estimate |
+| `llm.cost.usd` + `llm.cost_unpriced`, no estimate | omitted | omitted; the raw `0` exports as `loom.llm.cost.usd` |
+
+Without this rule an unpriced call would be exported as free usage, and a backend that sums cost over a trace would under-count it with no sign of the gap. An explicit `llm.cost.total` or `gen_ai.usage.cost` on the span still wins. A client that prices an unknown model at `0` or at a substitute rate without setting `llm.cost_unpriced` cannot be told apart from a known cost; that is a provider-side limit, not handled by the exporter.
 
 **Explicit values are authoritative**: an explicit `llm.token_count.prompt` of 100 next to counters summing to 10 exports 100, and the derived total uses 100. Only derived counts are guaranteed to equal the component arithmetic.
 
