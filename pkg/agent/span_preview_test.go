@@ -188,3 +188,115 @@ func TestAgentBuildsNoPreviewsWhenNotRecording(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.Equal(t, "the answer is password=[REDACTED]", events[0]["response_preview"])
 }
+
+// endedSpanTracer passes every call to a real tracer and keeps each span as
+// the real tracer receives it in EndSpan, which is what that tracer exports.
+type endedSpanTracer struct {
+	observability.Tracer
+	mu    sync.Mutex
+	ended []*observability.Span
+}
+
+func (c *endedSpanTracer) EndSpan(span *observability.Span) {
+	c.mu.Lock()
+	c.ended = append(c.ended, span)
+	c.mu.Unlock()
+	c.Tracer.EndSpan(span)
+}
+
+func (c *endedSpanTracer) spans() []*observability.Span {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]*observability.Span(nil), c.ended...)
+}
+
+// TestAgentPreviewsFollowTracerPrivacy checks the agent's content previews
+// against the privacy settings of the OTelTracer that made the spans (issue
+// 721): RedactPII=false keeps a 10-digit number that the phone pattern would
+// replace, and AllowedAttributes keeps the named keys as they are. The OTLP
+// endpoint is never reached: the spans are read as the tracer gets them.
+func TestAgentPreviewsFollowTracerPrivacy(t *testing.T) {
+	const (
+		question = "rows after 1733500000?"
+		content  = "42 rows after 1733500000, password=hunter2xyz"
+		thinking = "filter on 1733500000"
+	)
+	redactedContent := "42 rows after [PHONE_REDACTED], password=[REDACTED]"
+
+	cases := []struct {
+		name    string
+		privacy observability.PrivacyConfig
+		want    map[string]string // attribute or event field -> value
+	}{
+		{
+			name:    "RedactPII false",
+			privacy: observability.PrivacyConfig{RedactCredentials: true},
+			want: map[string]string{
+				"message.preview":  question,
+				"response.preview": "42 rows after 1733500000, password=[REDACTED]",
+				"response_preview": "42 rows after 1733500000, password=[REDACTED]",
+				"thinking":         thinking,
+			},
+		},
+		{
+			name:    "both rules on",
+			privacy: observability.PrivacyConfig{RedactCredentials: true, RedactPII: true},
+			want: map[string]string{
+				"message.preview":  "rows after [PHONE_REDACTED]?",
+				"response.preview": redactedContent,
+				"response_preview": redactedContent,
+				"thinking":         "filter on [PHONE_REDACTED]",
+			},
+		},
+		{
+			name: "AllowedAttributes",
+			privacy: observability.PrivacyConfig{
+				RedactCredentials: true, RedactPII: true,
+				AllowedAttributes: []string{"message.preview", "response_preview"},
+			},
+			want: map[string]string{
+				"message.preview":  question,
+				"response.preview": redactedContent,
+				"response_preview": content,
+				"thinking":         "filter on [PHONE_REDACTED]",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			otel, err := observability.NewOTelTracer(observability.OTelConfig{
+				Endpoint: "http://127.0.0.1:1/v1/traces",
+				Insecure: true,
+				Privacy:  tc.privacy,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = otel.Shutdown(context.Background()) })
+			tracer := &endedSpanTracer{Tracer: otel}
+
+			_, err = previewAgent(tracer, content, thinking).Chat(context.Background(), "privacy-"+tc.name, question)
+			require.NoError(t, err)
+
+			spans := tracer.spans()
+			got := map[string]string{}
+			for _, sp := range spans {
+				if sp.Name != "agent.chat" {
+					continue
+				}
+				for _, key := range []string{"message.preview", "response.preview"} {
+					if v, ok := sp.Attributes[key].(string); ok {
+						got[key] = v
+					}
+				}
+			}
+			events := llmResponseEvents(spans)
+			require.Len(t, events, 1)
+			for _, key := range []string{"response_preview", "thinking"} {
+				if v, ok := events[0][key].(string); ok {
+					got[key] = v
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

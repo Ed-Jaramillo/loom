@@ -97,6 +97,13 @@ type Span struct {
 	// notRecorded is set by tracers that drop their spans (NoOpTracer), so
 	// callers can skip building attributes nobody will read. See IsRecording.
 	notRecorded bool
+
+	// privacy is the export privacy configuration of the tracer that made the
+	// span (OTelTracer, HawkTracer), so record-time previews follow the same
+	// rules as export. Nil means the tracer has none; previews then remove
+	// credentials and PII. See Span.RedactPreview. Read-only, owned by the
+	// tracer.
+	privacy *PrivacyConfig
 }
 
 // IsRecording reports whether the tracer that made the span exports it. It is

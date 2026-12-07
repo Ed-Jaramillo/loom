@@ -2001,14 +2001,16 @@ func hasTextBlock(blocks []ContentBlock) bool {
 // to avoid bloating OTLP traces with large message bodies.
 const maxPreviewLen = observability.DefaultMaxContentLength
 
-// truncatePreview redacts credentials and PII before bounding s to maxPreviewLen
-// runes, so sensitive values crossing the truncation edge do not leak fragments.
+// truncatePreview redacts s before bounding it to maxPreviewLen runes, so
+// sensitive values crossing the truncation edge do not leak fragments. The
+// redaction follows the privacy settings of the tracer that made span, for
+// the attribute key the preview is recorded under.
 //
-// Call it only for a span that IsRecording. Redacting runs every credential
-// and PII pattern over the preview window, and the agent builds its spans
+// Call it only for a span that IsRecording. Redacting runs the credential
+// and PII patterns over the preview window, and the agent builds its spans
 // also when tracing is off (NoOpTracer), where the result is dropped.
-func truncatePreview(s string) string {
-	return observability.RedactPreview(s)
+func truncatePreview(span *observability.Span, key, s string) string {
+	return span.RedactPreview(key, s)
 }
 
 // chat runs the full conversation lifecycle — span setup, user-message
@@ -2058,7 +2060,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	span.SetAttribute(observability.AttrSessionID, sessionID)
 	span.SetAttribute("message.length", len(userMessage))
 	if span.IsRecording() {
-		span.SetAttribute("message.preview", truncatePreview(userMessage))
+		span.SetAttribute("message.preview", truncatePreview(span, "message.preview", userMessage))
 	}
 	if p.reportContentBlocks {
 		span.SetAttribute("message.content_blocks", len(p.contentBlocks))
@@ -2346,7 +2348,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	span.SetAttribute("conversation.stop_reason", response.Metadata["stop_reason"])
 	span.SetAttribute("response.length", len(response.Content))
 	if span.IsRecording() {
-		span.SetAttribute("response.preview", truncatePreview(response.Content))
+		span.SetAttribute("response.preview", truncatePreview(span, "response.preview", response.Content))
 	}
 
 	// Check if we hit limits
@@ -3237,10 +3239,10 @@ func (a *Agent) runConversationLoop(ctx Context) (*Response, error) {
 		// redaction work would be thrown away.
 		if span.IsRecording() {
 			if llmResp.Thinking != "" {
-				llmEvent["thinking"] = truncateString(observability.RedactWindow(llmResp.Thinking), 2000)
+				llmEvent["thinking"] = truncateString(span.RedactWindow("thinking", llmResp.Thinking), 2000)
 			}
 			if llmResp.Content != "" {
-				llmEvent["response_preview"] = truncateString(observability.RedactWindow(llmResp.Content), 500)
+				llmEvent["response_preview"] = truncateString(span.RedactWindow("response_preview", llmResp.Content), 500)
 			}
 		}
 		// Include tool call names for quick scan
@@ -4778,7 +4780,7 @@ func (a *Agent) graphMemoryNote(ctx context.Context, session *types.Session) str
 		return ""
 	}
 	if span.IsRecording() {
-		span.SetAttribute("recall.query", truncatePreview(searchQuery))
+		span.SetAttribute("recall.query", truncatePreview(span, "recall.query", searchQuery))
 	}
 
 	// Gather candidate memories from multiple sources.

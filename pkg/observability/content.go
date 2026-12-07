@@ -13,6 +13,8 @@
 // limitations under the License.
 package observability
 
+import "slices"
+
 // DefaultMaxContentLength is the number of runes TruncateContent keeps.
 const DefaultMaxContentLength = 200
 
@@ -73,6 +75,38 @@ func RedactWindow(s string) string {
 	window, _ := runePrefix(s, RedactionWindowRunes)
 	return RedactText(window)
 }
+
+// RedactPreview is the package RedactPreview under the privacy settings of
+// the tracer that made the span, for the attribute or event attribute key the
+// preview is recorded under. Redaction follows RedactCredentials and
+// RedactPII, and a key in AllowedAttributes is only truncated, as at export.
+// A span whose tracer has no privacy settings (EmbeddedTracer, MockTracer, a
+// Tracer from outside this package) gets both rules, as RedactPreview does.
+func (s *Span) RedactPreview(key, text string) string {
+	preview, _ := redactPreviewWhole(text, s.previewRedactor(key))
+	return preview
+}
+
+// RedactWindow is the package RedactWindow under the privacy settings of the
+// tracer that made the span, for the given key (see Span.RedactPreview). The
+// result is at most RedactionWindowRunes runes also when nothing is redacted.
+func (s *Span) RedactWindow(key, text string) string {
+	window, _ := runePrefix(text, RedactionWindowRunes)
+	return s.previewRedactor(key)(window)
+}
+
+func (s *Span) previewRedactor(key string) func(string) string {
+	if s == nil || s.privacy == nil {
+		return RedactText
+	}
+	cfg := *s.privacy
+	if slices.Contains(cfg.AllowedAttributes, key) {
+		return keepText
+	}
+	return func(text string) string { return redactConfiguredString(text, cfg) }
+}
+
+func keepText(s string) string { return s }
 
 func redactPreviewWhole(s string, redact func(string) string) (preview string, whole bool) {
 	window, cut := runePrefix(s, RedactionWindowRunes)

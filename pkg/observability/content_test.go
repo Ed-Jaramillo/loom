@@ -315,3 +315,70 @@ func BenchmarkRedactPreview_WindowBound(b *testing.B) {
 		})
 	}
 }
+
+// TestSpanRedactPreviewFollowsPrivacy pins Span.RedactPreview and
+// Span.RedactWindow to the privacy settings of the tracer that made the span
+// (issue 721), and to the both-rules default for a span without them.
+func TestSpanRedactPreviewFollowsPrivacy(t *testing.T) {
+	const in = "at 1733500000 mail jane.doe@example.com with password=hunter2xyz"
+	const both = "at [PHONE_REDACTED] mail [EMAIL_REDACTED] with password=[REDACTED]"
+	withPrivacy := func(cfg PrivacyConfig) *Span { return &Span{privacy: &cfg} }
+
+	cases := []struct {
+		name string
+		span *Span
+		key  string
+		want string
+	}{
+		{"nil span", nil, "message.preview", both},
+		{"tracer without privacy settings", &Span{}, "message.preview", both},
+		{"both rules", withPrivacy(PrivacyConfig{RedactCredentials: true, RedactPII: true}), "message.preview", both},
+		{"credentials only", withPrivacy(PrivacyConfig{RedactCredentials: true}), "message.preview",
+			"at 1733500000 mail jane.doe@example.com with password=[REDACTED]"},
+		{"PII only", withPrivacy(PrivacyConfig{RedactPII: true}), "message.preview",
+			"at [PHONE_REDACTED] mail [EMAIL_REDACTED] with password=hunter2xyz"},
+		{"no rules", withPrivacy(PrivacyConfig{}), "message.preview", in},
+		{"allowed key", withPrivacy(PrivacyConfig{RedactCredentials: true, RedactPII: true, AllowedAttributes: []string{"message.preview"}}), "message.preview", in},
+		{"other key than the allowed one", withPrivacy(PrivacyConfig{RedactCredentials: true, RedactPII: true, AllowedAttributes: []string{"response.preview"}}), "message.preview", both},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.span.RedactPreview(tc.key, in); got != tc.want {
+				t.Errorf("RedactPreview = %q, want %q", got, tc.want)
+			}
+			if got := tc.span.RedactWindow(tc.key, in); got != tc.want {
+				t.Errorf("RedactWindow = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// The rule that is on still runs before truncation: an email address
+	// across the 200-rune edge leaves no fragment with PII redaction only.
+	span := withPrivacy(PrivacyConfig{RedactPII: true})
+	edge := strings.Repeat("a", DefaultMaxContentLength-10) + " jane.doe@example.com tail"
+	if got := span.RedactPreview("message.preview", edge); strings.Contains(got, "jane.doe") {
+		t.Errorf("fragment of the email address left at the edge: %q", got)
+	}
+
+	// Without redaction the bounds are unchanged: a preview keeps 200 runes
+	// and the window RedactionWindowRunes runes.
+	open := withPrivacy(PrivacyConfig{})
+	long := strings.Repeat("界", RedactionWindowRunes+50)
+	if got := open.RedactPreview("message.preview", long); got != TruncateContent(long) {
+		t.Errorf("unredacted preview is not TruncateContent of the input")
+	}
+	if got := open.RedactWindow("message.preview", long); len([]rune(got)) != RedactionWindowRunes {
+		t.Errorf("unredacted window has %d runes, want %d", len([]rune(got)), RedactionWindowRunes)
+	}
+}
+
+// TestOTelTracerSpansCarryPrivacy checks that OTelTracer hands its privacy
+// settings to the spans it makes.
+func TestOTelTracerSpansCarryPrivacy(t *testing.T) {
+	tr, _ := newInMemoryOTelTracer(t) // privacy: both rules off
+	_, span := tr.StartSpan(t.Context(), "llm.completion")
+	defer tr.EndSpan(span)
+	if got := span.RedactPreview("message.preview", "at 1733500000"); got != "at 1733500000" {
+		t.Errorf("RedactPreview = %q, want the input unchanged with both rules off", got)
+	}
+}
