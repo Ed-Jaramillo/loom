@@ -888,9 +888,13 @@ These call sites redact through the span (`Span.RedactPreview` and
 `Span.RedactWindow`, with the attribute or event field key), so they follow
 the `PrivacyConfig` of the tracer that made the span: `RedactCredentials` and
 `RedactPII` choose the rules, and a key in `AllowedAttributes` is only
-truncated, as at export. `OTelTracer` and `HawkTracer` give their spans their
-privacy settings; a span from a tracer without them (the embedded tracer, the
-mock tracer, a `Tracer` from outside the package) gets both rules. The package
+truncated, as at export. `OTelTracer` gives its spans its privacy settings.
+`HawkTracer` does so only when its `Privacy` turns on a rule or lists an
+allowed attribute: the Hawk tracers the shipped binaries build have a
+zero-value `Privacy` ([#716](https://github.com/teradata-labs/loom/issues/716)),
+and their previews keep both rules rather than export unredacted. A span from a
+tracer without privacy settings (the embedded tracer, the mock tracer, a
+`Tracer` from outside the package) gets both rules. The package
 functions `RedactPreview`, `RedactPreviewWhole` and `RedactWindow` always
 apply both rules.
 
