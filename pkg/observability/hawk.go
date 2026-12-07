@@ -137,7 +137,7 @@ func (t *HawkTracer) StartSpan(ctx context.Context, name string, opts ...SpanOpt
 		Name:       name,
 		StartTime:  time.Now(),
 		Attributes: make(map[string]interface{}),
-		privacy:    &t.config.Privacy,
+		privacy:    t.previewPrivacy(),
 	}
 
 	// Apply options
@@ -159,6 +159,19 @@ func (t *HawkTracer) StartSpan(ctx context.Context, name string, opts ...SpanOpt
 	}
 
 	return ContextWithSpan(ctx, span), span
+}
+
+// previewPrivacy is the privacy configuration Hawk spans give record-time
+// previews (see Span.RedactPreview). A zero-value Privacy gives none, so the
+// previews keep both redaction rules: every Hawk tracer the shipped binaries
+// build has no PrivacyConfig yet (issue 716), and following it would export
+// the previews unredacted.
+func (t *HawkTracer) previewPrivacy() *PrivacyConfig {
+	p := &t.config.Privacy
+	if !p.RedactCredentials && !p.RedactPII && len(p.AllowedAttributes) == 0 {
+		return nil
+	}
+	return p
 }
 
 // EndSpan completes a span and buffers it for export.
