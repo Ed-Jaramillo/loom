@@ -115,6 +115,7 @@ func (t *OTelTracer) StartSpan(ctx context.Context, name string, opts ...SpanOpt
 		Name:       name,
 		StartTime:  time.Now(),
 		Attributes: make(map[string]interface{}),
+		privacy:    &t.privacy,
 	}
 	for _, opt := range opts {
 		opt(loomSpan)

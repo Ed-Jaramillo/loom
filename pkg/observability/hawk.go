@@ -137,6 +137,7 @@ func (t *HawkTracer) StartSpan(ctx context.Context, name string, opts ...SpanOpt
 		Name:       name,
 		StartTime:  time.Now(),
 		Attributes: make(map[string]interface{}),
+		privacy:    &t.config.Privacy,
 	}
 
 	// Apply options
