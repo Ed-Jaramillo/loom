@@ -489,20 +489,21 @@ const maxPreviewRunes = observability.DefaultMaxContentLength
 
 // redactPreview builds every content preview on LLM spans. Tests replace it
 // to count preview work.
-var redactPreview = observability.RedactPreview //nolint:gochecknoglobals
+var redactPreview = (*observability.Span).RedactPreview //nolint:gochecknoglobals
 
-// truncatePreview redacts credentials and PII before bounding content exported
-// to observability backends, so sensitive values crossing the truncation edge
-// do not leak fragments.
-func truncatePreview(content string) string {
-	return redactPreview(content)
+// truncatePreview redacts content before bounding it, so sensitive values
+// crossing the truncation edge do not leak fragments. The redaction follows
+// the privacy settings of the tracer that made span, for the attribute key
+// the preview is recorded under.
+func truncatePreview(span *observability.Span, key, content string) string {
+	return redactPreview(span, key, content)
 }
 
 // setRequestPreviews records the last user message as message.preview, which
 // maps to gen_ai.prompt (the Opik input column).
 //
 // Nothing is built for a span that is not exported. A preview is redacted
-// before it is bounded, which runs every credential and PII pattern over up
+// before it is bounded, which runs the credential and PII patterns over up
 // to observability.RedactionWindowRunes runes; the truncation it replaced only
 // counted runes. Every LLM call goes through this wrapper, also when tracing
 // is off (NoOpTracer), so the unguarded call would add that cost to each call
@@ -511,7 +512,11 @@ func setRequestPreviews(span *observability.Span, messages []llmtypes.Message) {
 	if !span.IsRecording() {
 		return
 	}
-	if preview := lastUserMessagePreview(messages); preview != "" {
+	text, ok := lastUserMessageText(messages)
+	if !ok {
+		return
+	}
+	if preview := truncatePreview(span, "message.preview", text); preview != "" {
 		span.SetAttribute("message.preview", preview)
 	}
 }
@@ -524,26 +529,27 @@ func setResponsePreviews(span *observability.Span, resp *llmtypes.LLMResponse) {
 	if !span.IsRecording() || resp == nil {
 		return
 	}
-	if preview := truncatePreview(resp.Content); preview != "" {
+	if preview := truncatePreview(span, "response.preview", resp.Content); preview != "" {
 		span.SetAttribute("response.preview", preview)
 	}
 	if resp.Thinking != "" {
 		span.AddEvent("llm.thinking", map[string]interface{}{
-			"content": truncatePreview(resp.Thinking),
+			"content": truncatePreview(span, "content", resp.Thinking),
 		})
 	}
 }
 
-// lastUserMessagePreview returns a bounded preview of the last user message.
-// For multi-modal messages it concatenates text blocks, skipping image blocks.
-func lastUserMessagePreview(messages []llmtypes.Message) string {
+// lastUserMessageText returns the text of the last user message, and whether
+// there is a user message. For multi-modal messages it concatenates text
+// blocks, skipping image blocks.
+func lastUserMessageText(messages []llmtypes.Message) (string, bool) {
 	for i := len(messages) - 1; i >= 0; i-- {
 		m := messages[i]
 		if m.Role != "user" {
 			continue
 		}
 		if m.Content != "" {
-			return truncatePreview(m.Content)
+			return m.Content, true
 		}
 		var parts []string
 		for _, b := range m.ContentBlocks {
@@ -551,9 +557,9 @@ func lastUserMessagePreview(messages []llmtypes.Message) string {
 				parts = append(parts, b.Text)
 			}
 		}
-		return truncatePreview(strings.Join(parts, " "))
+		return strings.Join(parts, " "), true
 	}
-	return ""
+	return "", false
 }
 
 // Ensure InstrumentedProvider implements LLMProvider interface

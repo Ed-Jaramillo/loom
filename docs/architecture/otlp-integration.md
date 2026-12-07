@@ -884,9 +884,15 @@ redacts first with `RedactWindow`, which is the redaction step of
 returns them, and the caller truncates the result. A producer that truncates
 first exports the head of a credential, card number or email address that
 crosses its cut, because the exporter cannot recognize the fragment.
-Record-time redaction happens before the span reaches a tracer, so these
-previews are redacted for every tracer, including Hawk and the embedded
-tracer, whatever their privacy settings.
+These call sites redact through the span (`Span.RedactPreview` and
+`Span.RedactWindow`, with the attribute or event field key), so they follow
+the `PrivacyConfig` of the tracer that made the span: `RedactCredentials` and
+`RedactPII` choose the rules, and a key in `AllowedAttributes` is only
+truncated, as at export. `OTelTracer` and `HawkTracer` give their spans their
+privacy settings; a span from a tracer without them (the embedded tracer, the
+mock tracer, a `Tracer` from outside the package) gets both rules. The package
+functions `RedactPreview`, `RedactPreviewWhole` and `RedactWindow` always
+apply both rules.
 
 Two producers still truncate before export and can leave such a fragment:
 `query.preview` in `pkg/fabric` (500 bytes) and the workflow prompt
