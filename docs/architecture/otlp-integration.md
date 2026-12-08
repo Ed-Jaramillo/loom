@@ -824,7 +824,9 @@ enable `PrivacyConfig` is tracked in
 [#716](https://github.com/teradata-labs/loom/issues/716)). The record-time
 fields (`message.preview`, `response.preview`, `recall.query`, the
 `llm.thinking` event `content`, and `turn.llm_response` `response_preview`
-and `thinking`) are redacted before any tracer sees them, Hawk included.
+and `thinking`) are redacted with both rules when they are written, because
+these Hawk tracers have a zero-value `Privacy` (see
+[Record-time previews and local storage](#record-time-previews-and-local-storage)).
 Every other attribute and the status message go to Hawk from these binaries
 unredacted, as on `main`. The Hawk export behaviour described above applies
 only to code that sets `HawkConfig.Privacy` itself.
@@ -858,14 +860,17 @@ value (`connect(password=…)`) are taken as one slice; building them one at a
 time made `password=x` followed by 100,000 `)` allocate about 10 GB.
 
 `AllowedAttributes` bypasses both rules of the export-time pass for the named
-span or event attribute. The record-time previews Loom writes are already
-redacted when they are written, so allow-listing one of their keys
+span or event attribute. The record-time previews Loom writes
 (`message.preview`, `response.preview`, `recall.query`, the `llm.thinking`
-content and the `turn.llm_response` fields) does not export it unredacted
-(making record-time redaction follow `PrivacyConfig` is tracked in
-[#721](https://github.com/teradata-labs/loom/issues/721)). `query.preview`,
-the workflow prompt attributes and any attribute an embedder sets directly are
-not redacted at record time, so allow-listing them exports them as written
+content and the `turn.llm_response` fields) follow the same list when they are
+written: on a span from `OTelTracer`, or from a `HawkTracer` whose `Privacy`
+turns on a rule or lists an allowed attribute, an allow-listed preview key is
+only truncated, so it is exported unredacted. A span from a tracer without
+privacy settings keeps both rules for these previews (see
+[Record-time previews and local storage](#record-time-previews-and-local-storage)).
+`query.preview`, the workflow prompt attributes and any attribute an embedder
+sets directly are not redacted at record time, so allow-listing them exports
+them as written
 (redacting the first two at record time is tracked in
 [#725](https://github.com/teradata-labs/loom/issues/725)).
 It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
