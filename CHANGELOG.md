@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Exported span redaction and content bounds (#643)
+- Span and event credential keys now use one normalized matcher across OTel and Hawk, including camelCase names. Token counters and opaque keys such as `token_value` are retained.
+- OTLP span and event values redact recognized credentials and supported PII in nested JSON-marshalable lists and maps, including status messages. Unsupported values are omitted and reported.
+- Preview and text redaction use bounded 4,096-rune windows, 200-rune previews and at most eight passes. Pattern matching does not identify every possible secret or PII value.
+
 #### Arize Phoenix: example config, guide and OTLP receiver test (#642)
 - **`examples/config/otlp-phoenix.yaml`** exports to a local Phoenix (`http://127.0.0.1:6006/v1/traces`) and selects the Phoenix project with `otlp_headers.x-project-name`. Loom listens on the loopback address and the tool policy offers no tools (`yolo: false`, `require_approval: true`, `allowed_tools: []`, `default_action: deny`). It uses only existing config keys and holds no credentials.
 - **Guide `docs/guides/integration/phoenix-observability.md`** covers the quick start, how to find a turn's span in the Phoenix UI or through `GET /v1/projects/{project}/spans`, the security notes (overrides of the tool policy, plaintext HTTP on loopback only, sensitive trace content, Phoenix's port 4317) and troubleshooting. It also lists which Phoenix views are not yet correct and the issue planned for each.

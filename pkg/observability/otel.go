@@ -255,80 +255,67 @@ func redactOTelSpan(span *Span, cfg PrivacyConfig) *Span {
 
 	redacted := *span
 	redacted.Attributes = make(map[string]interface{}, len(span.Attributes))
-	for k, v := range span.Attributes {
-		redacted.Attributes[k] = v
-	}
 	redacted.Events = make([]Event, len(span.Events))
 	for i, event := range span.Events {
 		redacted.Events[i] = event
 		redacted.Events[i].Attributes = make(map[string]interface{}, len(event.Attributes))
-		for k, v := range event.Attributes {
-			redacted.Events[i].Attributes[k] = v
-		}
 	}
-	span = &redacted
+	redacted.Status = span.Status
 
 	allowed := make(map[string]bool, len(cfg.AllowedAttributes))
 	for _, k := range cfg.AllowedAttributes {
 		allowed[k] = true
 	}
 
-	if cfg.RedactCredentials {
-		credKeys := []string{
-			"password", "api_key", "token", "secret", "authorization",
-			"access_token", "refresh_token", "bearer", "apikey",
-			"client_secret", "private_key", "ssh_key", "aws_secret",
+	var conversionErr error
+	for k, v := range span.Attributes {
+		if allowed[k] {
+			redacted.Attributes[k] = v
+			continue
 		}
-		for _, k := range credKeys {
-			if !allowed[k] {
-				delete(span.Attributes, k)
-			}
+		if cfg.RedactCredentials && isCredentialField(k) {
+			continue
 		}
-		for k := range span.Attributes {
-			kl := strings.ToLower(k)
-			if !allowed[k] {
-				if strings.Contains(kl, "password") || strings.Contains(kl, "secret") ||
-					(strings.Contains(kl, "key") && strings.Contains(kl, "api")) {
-					delete(span.Attributes, k)
-				}
-			}
+		value, err := sanitizeAttributeValue(v, cfg)
+		if err != nil {
+			conversionErr = err
+			continue
 		}
+		redacted.Attributes[k] = value
 	}
-
-	if cfg.RedactPII {
-		for k, v := range span.Attributes {
+	for i, event := range span.Events {
+		for k, v := range event.Attributes {
 			if allowed[k] {
+				redacted.Events[i].Attributes[k] = v
 				continue
 			}
-			if s, ok := v.(string); ok {
-				r := emailPattern.ReplaceAllString(s, "[EMAIL_REDACTED]")
-				r = phonePattern.ReplaceAllString(r, "[PHONE_REDACTED]")
-				r = ssnPattern.ReplaceAllString(r, "[SSN_REDACTED]")
-				r = creditCardPattern.ReplaceAllString(r, "[CARD_REDACTED]")
-				if r != s {
-					span.Attributes[k] = r
-				}
+			if cfg.RedactCredentials && isCredentialField(k) {
+				continue
 			}
-		}
-		for i := range span.Events {
-			for k, v := range span.Events[i].Attributes {
-				if allowed[k] {
-					continue
-				}
-				if s, ok := v.(string); ok {
-					r := emailPattern.ReplaceAllString(s, "[EMAIL_REDACTED]")
-					r = phonePattern.ReplaceAllString(r, "[PHONE_REDACTED]")
-					r = ssnPattern.ReplaceAllString(r, "[SSN_REDACTED]")
-					r = creditCardPattern.ReplaceAllString(r, "[CARD_REDACTED]")
-					if r != s {
-						span.Events[i].Attributes[k] = r
-					}
-				}
+			value, err := sanitizeAttributeValue(v, cfg)
+			if err != nil {
+				conversionErr = err
+				continue
 			}
+			redacted.Events[i].Attributes[k] = value
 		}
 	}
 
-	return span
+	if cfg.RedactCredentials {
+		redacted.Status.Message = RedactText(redacted.Status.Message)
+	}
+	if cfg.RedactPII {
+		redacted.Status.Message = RedactPIIText(redacted.Status.Message)
+	}
+	if conversionErr != nil {
+		if redacted.Status.Message != "" {
+			redacted.Status.Message = fmt.Sprintf("%s; privacy redaction omitted unsupported attribute: %v", redacted.Status.Message, conversionErr)
+		} else {
+			redacted.Status.Message = fmt.Sprintf("privacy redaction omitted unsupported attribute: %v", conversionErr)
+		}
+	}
+
+	return &redacted
 }
 
 // Ensure OTelTracer implements Tracer.

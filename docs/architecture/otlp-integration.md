@@ -752,6 +752,20 @@ The `OTelTracer` follows the same best-effort strategy as `HawkTracer`:
 
 The redaction function operates on a copy so exporting a span does not mutate the caller-owned span or event attributes.
 
+#### Export-time content redaction
+
+`PrivacyConfig` controls export-time redaction for both OTel and Hawk:
+
+- Credential keys are normalized across camelCase and separators. Credential attributes in span and event maps are omitted.
+- Recognized credential pairs inside string, list and map values are replaced. Supported nested JSON-marshalable values are inspected.
+- Email, phone, SSN and card patterns are replaced in supported nested string values and in span status messages.
+- Unsupported or unencodable attribute values are omitted rather than passed through unchanged. The export reports the conversion failure in span status.
+- `AllowedAttributes` names remain unchanged. Resource attributes are outside the span and event attribute pass.
+
+Export redaction does not redact the embedded local `eval_runs` record. `GetTrace` record-time handling is separate and depends on the access check tracked by issue #601.
+
+Preview helpers use a 4,096-rune bounded window and at most eight redaction passes. `RedactPreview` returns 200 runes; `RedactPreviewWhole` returns the bounded window. Pattern-based redaction does not detect every secret or PII value.
+
 ### Transport Security
 
 - HTTPS is strongly recommended for the `otlp_endpoint` in any non-local deployment

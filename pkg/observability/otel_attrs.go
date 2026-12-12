@@ -14,7 +14,9 @@
 package observability
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -136,7 +138,27 @@ func toOTelAttr(key string, v interface{}) attribute.KeyValue {
 		return attribute.Float64(key, val)
 	case bool:
 		return attribute.Bool(key, val)
+	case []string:
+		return attribute.StringSlice(key, val)
+	case []int:
+		result := make([]int64, len(val))
+		for i := range val {
+			result[i] = int64(val[i])
+		}
+		return attribute.Int64Slice(key, result)
+	case []int64:
+		return attribute.Int64Slice(key, val)
+	case []float64:
+		return attribute.Float64Slice(key, val)
+	case []bool:
+		return attribute.BoolSlice(key, val)
 	default:
+		rv := reflect.ValueOf(v)
+		if rv.IsValid() && (rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array || rv.Kind() == reflect.Struct) {
+			if encoded, err := json.Marshal(v); err == nil {
+				return attribute.String(key, string(encoded))
+			}
+		}
 		return attribute.String(key, fmt.Sprintf("%v", val))
 	}
 }

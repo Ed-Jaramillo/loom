@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -340,99 +339,7 @@ func (t *HawkTracer) flushNow() error {
 // redact applies privacy rules to span before export.
 // This removes sensitive data (credentials, PII) while preserving debugging utility.
 func (t *HawkTracer) redact(span *Span) *Span {
-	if !t.config.Privacy.RedactCredentials && !t.config.Privacy.RedactPII {
-		return span
-	}
-
-	// Create allowlist map for fast lookup
-	allowed := make(map[string]bool)
-	for _, key := range t.config.Privacy.AllowedAttributes {
-		allowed[key] = true
-	}
-
-	// Redact credential keys (remove entire attribute)
-	if t.config.Privacy.RedactCredentials {
-		credentialKeys := []string{
-			"password", "api_key", "token", "secret", "authorization",
-			"access_token", "refresh_token", "bearer", "apikey",
-			"client_secret", "private_key", "ssh_key", "aws_secret",
-		}
-		for _, key := range credentialKeys {
-			if !allowed[key] {
-				delete(span.Attributes, key)
-			}
-		}
-
-		// Also check for credential patterns in attribute keys
-		for key := range span.Attributes {
-			keyLower := strings.ToLower(key)
-			if !allowed[key] {
-				if strings.Contains(keyLower, "password") ||
-					strings.Contains(keyLower, "secret") ||
-					strings.Contains(keyLower, "token") ||
-					strings.Contains(keyLower, "key") && strings.Contains(keyLower, "api") {
-					delete(span.Attributes, key)
-				}
-			}
-		}
-	}
-
-	// Redact PII patterns from attribute values
-	if t.config.Privacy.RedactPII {
-		for key, value := range span.Attributes {
-			if allowed[key] {
-				continue // Skip allowlisted attributes
-			}
-
-			// Only redact string values
-			if strVal, ok := value.(string); ok {
-				redacted := strVal
-
-				// Redact emails
-				redacted = emailPattern.ReplaceAllString(redacted, "[EMAIL_REDACTED]")
-
-				// Redact phone numbers
-				redacted = phonePattern.ReplaceAllString(redacted, "[PHONE_REDACTED]")
-
-				// Redact SSN
-				redacted = ssnPattern.ReplaceAllString(redacted, "[SSN_REDACTED]")
-
-				// Redact credit cards
-				redacted = creditCardPattern.ReplaceAllString(redacted, "[CARD_REDACTED]")
-
-				// Optionally redact IP addresses (can be debated if PII)
-				// redacted = ipv4Pattern.ReplaceAllString(redacted, "[IP_REDACTED]")
-
-				// Update attribute if changed
-				if redacted != strVal {
-					span.Attributes[key] = redacted
-				}
-			}
-		}
-
-		// Redact PII from events
-		for i := range span.Events {
-			for key, value := range span.Events[i].Attributes {
-				if allowed[key] {
-					continue
-				}
-
-				if strVal, ok := value.(string); ok {
-					redacted := strVal
-					redacted = emailPattern.ReplaceAllString(redacted, "[EMAIL_REDACTED]")
-					redacted = phonePattern.ReplaceAllString(redacted, "[PHONE_REDACTED]")
-					redacted = ssnPattern.ReplaceAllString(redacted, "[SSN_REDACTED]")
-					redacted = creditCardPattern.ReplaceAllString(redacted, "[CARD_REDACTED]")
-
-					if redacted != strVal {
-						span.Events[i].Attributes[key] = redacted
-					}
-				}
-			}
-		}
-	}
-
-	return span
+	return redactOTelSpan(span, t.config.Privacy)
 }
 
 // traceBuffer is a thread-safe buffer for spans.

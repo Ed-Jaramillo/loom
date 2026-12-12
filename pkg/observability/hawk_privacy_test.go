@@ -321,7 +321,7 @@ func TestHawkTracer_CredentialKeyPatterns(t *testing.T) {
 		// Should remove
 		{"password in key", "user_password_hash", true},
 		{"secret in key", "database_secret_key", true},
-		{"token in key", "oauth_token_value", true},
+		{"opaque token value stays", "oauth_token_value", false},
 		{"api key pattern", "stripe_api_key", true},
 
 		// Should keep
@@ -517,5 +517,5 @@ func TestHawkTracer_OnlyStringValuesRedacted(t *testing.T) {
 	assert.Equal(t, 5551234567, redacted.Attributes["number"])
 	assert.Equal(t, true, redacted.Attributes["bool"])
 	assert.Nil(t, redacted.Attributes["nil"])
-	assert.Equal(t, map[string]string{"email": "test@example.com"}, redacted.Attributes["map"])
+	assert.Equal(t, map[string]interface{}{"email": "[EMAIL_REDACTED]"}, redacted.Attributes["map"])
 }
