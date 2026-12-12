@@ -223,7 +223,24 @@ func (s *MultiAgentServer) GetTrace(ctx context.Context, req *loomv1.GetTraceReq
 	s.mu.RLock()
 	tracer := s.tracer
 	traceStoreLcl := s.traceStoreLocal
+	archive := s.traceArchive
 	s.mu.RUnlock()
+
+	if archive != nil {
+		var live *storedTrace
+		if traceStoreLcl != nil {
+			live = traceStoreLcl.GetTrace(req.GetTraceId())
+		}
+		if live == nil {
+			archived, err := archive.get(req.GetTraceId())
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "read trace archive: %v", err)
+			}
+			if archived != nil {
+				return archived, nil
+			}
+		}
+	}
 
 	if tracer == nil {
 		return nil, status.Error(codes.FailedPrecondition, "tracer not configured")

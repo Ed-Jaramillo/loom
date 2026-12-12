@@ -7,10 +7,15 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"google.golang.org/protobuf/encoding/protojson"
 	"html"
+	"io"
+	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,9 +26,13 @@ import (
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/storage/postgres"
+	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -62,12 +71,19 @@ type AppHTMLProvider interface {
 
 // HTTPServer wraps gRPC server with HTTP/REST+SSE endpoints
 type HTTPServer struct {
-	grpcServer      *MultiAgentServer
-	httpServer      *http.Server
-	logger          *zap.Logger
-	grpcAddr        string
-	corsConfig      CORSConfig
-	appHTMLProvider AppHTMLProvider
+	grpcServer          *MultiAgentServer
+	httpServer          *http.Server
+	logger              *zap.Logger
+	grpcAddr            string
+	corsConfig          CORSConfig
+	appHTMLProvider     AppHTMLProvider
+	hitlStore           shuttle.HumanRequestStore
+	hitlOperators       map[string]string // Individually provisioned SQLite operator credentials.
+	skillsImportEnabled bool              // Explicit authorization for global skills writes.
+	hitlAuth            *Authenticator    // Tenant-aware JWT auth for PostgreSQL.
+	gatewayCredentials  credentials.TransportCredentials
+	trajectoriesEnabled bool
+	auth                *Authenticator
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -101,22 +117,166 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
 }
 
+// SetHumanRequestStore wires the shared HITL stored-request store so the
+// HTTP surface can answer held requests (approvals) — the same store the
+// `looms hitl` CLI and the contact_human tool share. Must be called before
+// Start(); not safe for concurrent use.
+func (h *HTTPServer) SetHumanRequestStore(store shuttle.HumanRequestStore) {
+	h.hitlStore = store
+}
+
+// SetHumanRequestOperators enables single-tenant HTTP writes for named operators.
+// Each credential grants access to all holds in that single-tenant store.
+// Reject ambiguous or weak credentials; configuration is immutable after Start.
+func (h *HTTPServer) SetHumanRequestOperators(operators map[string]string) error {
+	h.hitlOperators = nil
+	seen := make(map[string]bool)
+	copyOperators := make(map[string]string)
+	for name, token := range operators {
+		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, ":\r\n") || len(token) < 32 || seen[token] {
+			return fmt.Errorf("invalid or duplicate HITL operator credential")
+		}
+		seen[token] = true
+		copyOperators[name] = token
+	}
+	h.hitlOperators = copyOperators
+	return nil
+}
+
+// EnableSkillsImportHTTP separately opts named local operators into global skills writes.
+// This must be configured before Start; approval access alone never grants this privilege.
+func (h *HTTPServer) EnableSkillsImportHTTP() { h.skillsImportEnabled = true }
+
+func (h *HTTPServer) operatorIdentity(r *http.Request) string {
+	provided := r.Header.Get("Authorization")
+	var identity string
+	for name, token := range h.hitlOperators {
+		if subtle.ConstantTimeCompare([]byte(provided), []byte("Bearer "+token)) == 1 {
+			identity = "operator:" + name
+		}
+	}
+	return identity
+}
+
+func secureHTTP(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()
+}
+
+// SetHumanRequestAuthenticator enables tenant-scoped HITL HTTP responses
+// with verified Supabase JWT identity. The store must enforce user scoping
+// (PostgreSQL RLS); never enable this on shared single-tenant SQLite.
+// Must be called before Start.
+func (h *HTTPServer) SetHumanRequestAuthenticator(auth *Authenticator) {
+	h.hitlAuth = auth
+}
+
+// SetGatewayTransportCredentials configures verified transport security for
+// the HTTP gateway's gRPC connection. Call before Start.
+func (h *HTTPServer) SetGatewayTransportCredentials(creds credentials.TransportCredentials) {
+	h.gatewayCredentials = creds
+}
+
+// EnableTrajectories must be called before Start.
+func (h *HTTPServer) EnableTrajectories() { h.trajectoriesEnabled = true }
+
+// SetAuthenticator enables JWT verification on the HTTP/SSE endpoints that
+// bypass the gRPC interceptor chain (the SSE weave stream). Must be called
+// before Start; nil keeps the legacy unauthenticated behavior.
+func (h *HTTPServer) SetAuthenticator(a *Authenticator) { h.auth = a }
+
 // Start starts the HTTP server
 func (h *HTTPServer) Start(ctx context.Context) error {
+	handler, err := h.newGatewayHandler(ctx)
+	if err != nil {
+		return err
+	}
+	h.httpServer.Handler = handler
+	h.logger.Info("Starting HTTP server", zap.String("addr", h.httpServer.Addr))
+	if err := h.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return fmt.Errorf("HTTP server failed: %w", err)
+	}
+	return nil
+}
+
+// newGatewayHandler dials the gRPC server, registers every HTTP-annotated
+// service on a grpc-gateway mux, and wraps it with the custom routes.
+func (h *HTTPServer) newGatewayHandler(ctx context.Context) (http.Handler, error) {
 	// Create gRPC-gateway mux
 	mux := runtime.NewServeMux(
 		runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{}),
 	)
 
 	// Connect to gRPC server
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	err := loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts)
+	creds := h.gatewayCredentials
+	if creds == nil {
+		creds = insecure.NewCredentials()
+	}
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	// Wildcard listen addresses are not suitable upstream dial targets.
+	grpcAddr := h.grpcAddr
+	host, port, err := net.SplitHostPort(grpcAddr)
+	if err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		grpcAddr = net.JoinHostPort("localhost", port)
+	}
+	err = loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts)
 	if err != nil {
-		return fmt.Errorf("failed to register gateway: %w", err)
+		return nil, fmt.Errorf("failed to register gateway: %w", err)
 	}
 
-	// Create root mux with custom handlers
+	// FeedService carries google.api.http annotations and is served over
+	// gRPC; register it on the HTTP gateway too so HTTP-only clients (the
+	// IDE) can reach it. Its gRPC server is registered in cmd_serve.go.
+	if err := loomv1.RegisterFeedServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
+		return nil, fmt.Errorf("failed to register feed gateway: %w", err)
+	}
+
+	// TaskService (boards/tasks) and SkillsImportService carry
+	// google.api.http annotations and are served over gRPC; register them
+	// on the HTTP gateway too so HTTP-only clients (the IDE) can reach
+	// them. Their gRPC servers are registered in cmd_serve.go.
+	if err := loomv1.RegisterTaskServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
+		return nil, fmt.Errorf("failed to register task gateway: %w", err)
+	}
+	if err := loomv1.RegisterSkillsImportServiceHandlerFromEndpoint(ctx, mux, grpcAddr, opts); err != nil {
+		return nil, fmt.Errorf("failed to register skills gateway: %w", err)
+	}
+
+	var trajectories http.Handler
+	if h.trajectoriesEnabled {
+		trajectoryMux := runtime.NewServeMux(runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{MarshalOptions: protojson.MarshalOptions{EmitUnpopulated: true}}))
+		trajectoryOpts := append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)))
+		if err := loomv1.RegisterTrajectoryServiceHandlerFromEndpoint(ctx, trajectoryMux, grpcAddr, trajectoryOpts); err != nil {
+			return nil, fmt.Errorf("register trajectory gateway: %w", err)
+		}
+		trajectories = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+
+			trajectoryMux.ServeHTTP(w, r)
+		})
+	}
+
+	return h.routeHandler(mux, trajectories), nil
+}
+
+func (h *HTTPServer) gatewayHandler(mux http.Handler) http.Handler {
+	return h.routeHandler(mux, nil)
+}
+
+// routeHandler builds the custom HTTP routes around the grpc-gateway mux.
+// trajectories is nil unless trajectory routes are enabled.
+func (h *HTTPServer) routeHandler(mux, trajectories http.Handler) http.Handler {
 	rootMux := http.NewServeMux()
+	if trajectories != nil {
+		handler := trajectories
+		rootMux.HandleFunc("POST /v1/projects/{project}/trajectories:append", h.handleRetiredTrajectoryAppend)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories", handler)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}", handler)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}/events", handler)
+	}
 
 	// Health check
 	rootMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -128,9 +288,15 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 	rootMux.HandleFunc("/swagger-ui", h.handleSwaggerUI)
 	rootMux.HandleFunc("/swagger-ui/", h.handleSwaggerUI)
 	rootMux.HandleFunc("/openapi.json", h.handleOpenAPISpec)
+	rootMux.HandleFunc("/openapi/feed.json", h.handleFeedOpenAPISpec)
 
 	// SSE endpoint for streaming (custom handler)
 	rootMux.HandleFunc("/v1/weave:stream", h.handleStreamWeaveSSE)
+
+	// Stored HITL requests (approval holds): the answer interface, sharing
+	// the `looms hitl respond` semantics. The legacy clarification map is a
+	// different store and must not receive these (QC-07).
+	rootMux.HandleFunc("/v1/human-requests/", h.handleHumanRequestRespond)
 
 	// UI Apps browser endpoint
 	if h.appHTMLProvider != nil {
@@ -140,6 +306,18 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		})
 	}
 
+	// Skills imports mutate server-global filesystem state. Only individually
+	// provisioned single-tenant operators may reach the HTTP import RPCs.
+	skillsGuard := func(w http.ResponseWriter, r *http.Request) {
+		if !h.skillsImportEnabled || h.hitlAuth != nil || !secureHTTP(r) || h.operatorIdentity(r) == "" {
+			http.Error(w, "Skills import requires an authorized local operator", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}
+	rootMux.HandleFunc("/v1/skills", skillsGuard)
+	rootMux.HandleFunc("/v1/skills:bulkImport", skillsGuard)
+	rootMux.HandleFunc("/v1/skills/", skillsGuard)
 	// All other endpoints use grpc-gateway
 	rootMux.Handle("/", mux)
 
@@ -149,15 +327,7 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		handler = h.corsMiddleware(rootMux)
 	}
 
-	h.httpServer.Handler = handler
-
-	// Start server
-	h.logger.Info("Starting HTTP server", zap.String("addr", h.httpServer.Addr))
-	if err := h.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		return fmt.Errorf("HTTP server failed: %w", err)
-	}
-
-	return nil
+	return handler
 }
 
 // Stop gracefully stops the HTTP server
@@ -293,23 +463,206 @@ func (h *HTTPServer) handleSwaggerUI(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(html))
 }
 
-// handleOpenAPISpec serves the OpenAPI specification
+// handleOpenAPISpec serves the main contract with FeedService operations
+// merged in. Separate feed discovery is also available at /openapi/feed.json.
 func (h *HTTPServer) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
-	// Serve the main loom.swagger.json file
-	// In a production setup, this could be embedded or read from disk
-	specPath := "gen/openapiv2/loom/v1/loom.swagger.json"
-
-	// Try to read the spec file
-	spec, err := os.ReadFile(specPath)
+	spec, err := os.ReadFile("gen/openapiv2/loom/v1/loom.swagger.json")
 	if err != nil {
 		h.logger.Error("Failed to read OpenAPI spec", zap.Error(err))
-		http.Error(w, "OpenAPI spec not found", http.StatusNotFound)
+		http.Error(w, "OpenAPI spec not found", 404)
 		return
 	}
-
+	feedSpec, err := os.ReadFile("gen/openapiv2/loom/v1/feed.swagger.json")
+	if err != nil {
+		h.logger.Error("Failed to read Feed OpenAPI spec", zap.Error(err))
+		http.Error(w, "Feed OpenAPI spec unavailable", 500)
+		return
+	}
+	merged, err := mergeFeedOpenAPI(spec, feedSpec)
+	if err != nil {
+		h.logger.Error("Failed to merge OpenAPI spec", zap.Error(err))
+		http.Error(w, "OpenAPI spec unavailable", 500)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(merged)
+}
+func mergeFeedOpenAPI(main, feedSpec []byte) ([]byte, error) {
+	var base, extra map[string]json.RawMessage
+	if err := json.Unmarshal(main, &base); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(feedSpec, &extra); err != nil {
+		return nil, err
+	}
+	for _, section := range []string{"paths", "definitions"} {
+		var left, right map[string]json.RawMessage
+		if err := json.Unmarshal(base[section], &left); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(extra[section], &right); err != nil {
+			return nil, err
+		}
+		for k, v := range right {
+			if _, exists := left[k]; !exists {
+				left[k] = v
+			}
+		}
+		var err error
+		base[section], err = json.Marshal(left)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(base)
+}
+func (h *HTTPServer) handleFeedOpenAPISpec(w http.ResponseWriter, r *http.Request) {
+	spec, err := os.ReadFile("gen/openapiv2/loom/v1/feed.swagger.json")
+	if err != nil {
+		http.Error(w, "Feed OpenAPI spec not found", 404)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(spec)
+}
+
+func (h *HTTPServer) hitlStorageError(w http.ResponseWriter, err error) {
+	if h.logger != nil {
+		h.logger.Error("HITL storage operation failed", zap.Error(err))
+	}
+	http.Error(w, "Unable to access HITL request store", http.StatusInternalServerError)
+}
+
+// handleHumanRequestRespond answers a stored HITL hold. Unlike the regular
+// grpc-gateway paths this handler accesses the store directly, so it MUST
+// authenticate independently. Fail closed when the dedicated secret is unset.
+// SQLite uses a dedicated operator token; Postgres uses JWT + tenant RLS.
+func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if len(h.hitlOperators) == 0 && h.hitlAuth == nil {
+		http.Error(w, "HITL HTTP responses are disabled", http.StatusServiceUnavailable)
+		return
+	}
+	// A dedicated bearer token must not traverse an unencrypted remote HTTP
+	// connection. Loopback is allowed for the local IDE and a same-host TLS proxy.
+	if !secureHTTP(r) {
+		http.Error(w, "HITL HTTP responses require TLS or a loopback connection", http.StatusForbidden)
+		return
+	}
+	ctx := r.Context()
+	actor := ""
+	if h.hitlAuth != nil {
+		// Match the configured gRPC JWT validator and carry the verified user
+		// into the Postgres store context; without this the RLS query cannot
+		// locate the held request. Optional JWT mode is still strict here.
+		incoming := metadata.NewIncomingContext(ctx, metadata.Pairs(authMetadataKey, r.Header.Get("Authorization")))
+		var err error
+		ctx, err = h.hitlAuth.authenticate(incoming)
+		if err != nil || postgres.UserIDFromContext(ctx) == "" {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		actor = "user:" + postgres.UserIDFromContext(ctx)
+	} else {
+		actor = h.operatorIdentity(r)
+		if actor == "" {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+	if h.hitlStore == nil {
+		http.Error(w, "The HITL request store is not available on this server.", http.StatusNotImplemented)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/v1/human-requests/")
+	requestID, ok := strings.CutSuffix(path, ":respond")
+	if !ok || requestID == "" || len(requestID) > 256 || strings.Contains(requestID, "/") {
+		http.Error(w, "Expected /v1/human-requests/{request_id}:respond", http.StatusBadRequest)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	const maxBodyBytes = 16 << 10
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	decoder.DisallowUnknownFields()
+	var body struct {
+		Status   string `json:"status"`
+		Response string `json:"response"`
+	}
+	if err := decoder.Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+		}
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		http.Error(w, "Expected exactly one JSON object", http.StatusBadRequest)
+		return
+	}
+	switch body.Status {
+	case "approved", "rejected", "responded":
+	default:
+		http.Error(w, "invalid status (must be approved, rejected, or responded)", http.StatusBadRequest)
+		return
+	}
+	before, err := h.hitlStore.Get(ctx, requestID)
+	if err != nil || before == nil {
+		if err == nil || errors.Is(err, shuttle.ErrHumanRequestNotFound) {
+			http.Error(w, "Request not found", http.StatusNotFound)
+		} else {
+			h.hitlStorageError(w, err)
+		}
+		return
+	}
+	if before.RequestType == "parked" {
+		http.Error(w, "parked turns must be decided through ResumeChat", http.StatusConflict)
+		return
+	}
+	decisions, ok := h.hitlStore.(shuttle.HumanDecisionStore)
+	if !ok {
+		h.hitlStorageError(w, errors.New("store does not support explicit decision outcomes"))
+		return
+	}
+	outcome, err := decisions.DecideRequest(ctx, requestID, body.Status, body.Response, actor, nil)
+	if err != nil {
+		if errors.Is(err, shuttle.ErrHumanRequestNotFound) {
+			http.Error(w, "Request not found", http.StatusNotFound)
+		} else {
+			h.hitlStorageError(w, err)
+		}
+		return
+	}
+	switch outcome {
+	case shuttle.DecisionApplied:
+	case shuttle.DecisionAlreadyDecided, shuttle.DecisionExpired:
+		http.Error(w, string(outcome), http.StatusConflict)
+		return
+	default:
+		h.hitlStorageError(w, errors.New("unexpected decision outcome"))
+		return
+	}
+	// The atomic write itself proved that this request was applied. Do not
+	// risk turning a committed decision into an apparent failure on readback.
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"requestId":   requestID,
+		"status":      body.Status,
+		"respondedBy": actor,
+	})
 }
 
 // handleStreamWeaveSSE handles SSE streaming for /v1/weave:stream
@@ -319,6 +672,23 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Authenticate (when enabled) before doing any work: the SSE stream reaches
+	// the service directly and bypasses the gRPC interceptor chain, so it must
+	// verify the bearer itself.
+	ctx := withHTTPSlotOrigin(r.Context(), r)
+	if h.auth != nil {
+		var err error
+		ctx, err = h.auth.AuthenticateHTTP(ctx, r.Header.Get("Authorization"))
+		if err != nil {
+			code := http.StatusUnauthorized
+			if status.Code(err) == codes.InvalidArgument {
+				code = http.StatusBadRequest
+			}
+			http.Error(w, status.Convert(err).Message(), code)
+			return
+		}
+	}
+
 	// Parse request body
 	var req loomv1.WeaveRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -326,6 +696,23 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if h.hitlAuth != nil {
+		md, _ := metadata.FromIncomingContext(ctx)
+		md = md.Copy()
+		md.Set(authMetadataKey, r.Header.Get("Authorization"))
+		var err error
+		ctx, err = h.hitlAuth.authenticate(metadata.NewIncomingContext(ctx, md))
+		if err != nil || postgres.UserIDFromContext(ctx) == "" {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+	if key := r.Header.Get("X-Loom-Idempotency-Key"); key != "" {
+		md, _ := metadata.FromIncomingContext(ctx)
+		md = md.Copy()
+		md.Set(types.IdempotencyKeyMetadataKey, key)
+		ctx = metadata.NewIncomingContext(ctx, md)
+	}
 	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -336,8 +723,6 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-
-	ctx := withHTTPSlotOrigin(r.Context(), r)
 
 	// Create gRPC stream
 	stream := &sseStreamWrapper{
@@ -593,4 +978,25 @@ func (h *HTTPServer) handleAppHTML(w http.ResponseWriter, _ *http.Request, name 
 			"connect-src 'self'; frame-ancestors 'self'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(content) // #nosec -- trusted internal app HTML served with strict CSP headers
+}
+
+// handleRetiredTrajectoryAppend authenticates and refuses the retired write
+// route without reading its body. Gateway decoding otherwise precedes service
+// authorization and can buffer arbitrarily expensive attacker-controlled input.
+func (h *HTTPServer) handleRetiredTrajectoryAppend(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.auth == nil || r.Header.Get("Authorization") == "" {
+		http.Error(w, "bearer token required", http.StatusUnauthorized)
+		return
+	}
+	if _, err := h.auth.AuthenticateHTTP(r.Context(), r.Header.Get("Authorization")); err != nil {
+		code := http.StatusUnauthorized
+		if status.Code(err) == codes.InvalidArgument {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, status.Convert(err).Message(), code)
+		return
+	}
+	// The same result for every project; this route discloses no existence or binding.
+	http.Error(w, "trajectory archive is read-only", http.StatusForbidden)
 }
