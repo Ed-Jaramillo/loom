@@ -644,6 +644,32 @@ type agentContext struct {
 	userMessage string
 }
 
+// withSpanContext keeps the agent's session, task attribution and trajectory
+// values while making the recorded child span the parent of subsequent work.
+// The returned Context is private to this operation; concurrent tool calls
+// must never mutate their shared parent Context.
+func withSpanContext(ctx Context, spanCtx context.Context) Context {
+	if ac, ok := ctx.(*agentContext); ok {
+		child := *ac
+		child.Context = spanCtx
+		return &child
+	}
+	// Other Context wrappers must keep their methods (Session, Tracer and
+	// ProgressCallback). Only the four context.Context methods come from the
+	// span-bearing context, which already derives from the original wrapper.
+	return &spanBoundContext{Context: ctx, spanCtx: spanCtx}
+}
+
+type spanBoundContext struct {
+	Context
+	spanCtx context.Context
+}
+
+func (c *spanBoundContext) Deadline() (time.Time, bool) { return c.spanCtx.Deadline() }
+func (c *spanBoundContext) Done() <-chan struct{}       { return c.spanCtx.Done() }
+func (c *spanBoundContext) Err() error                  { return c.spanCtx.Err() }
+func (c *spanBoundContext) Value(key any) any           { return c.spanCtx.Value(key) }
+
 func (c *agentContext) Session() *Session {
 	return c.session
 }
