@@ -3291,7 +3291,6 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 					zap.String("agent", agentID))
 			}
 
-
 			if err != nil {
 				s.logger.Warn("Workflow sub-agent message check failed",
 					zap.String("agent", agentID),
