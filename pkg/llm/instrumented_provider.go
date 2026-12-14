@@ -607,18 +607,24 @@ func lastUserMessagePreview(messages []llmtypes.Message) string {
 		if m.Role != "user" {
 			continue
 		}
-		if m.Content != "" {
-			return truncatePreview(m.Content)
-		}
-		var parts []string
-		for _, b := range m.ContentBlocks {
-			if b.Type == "text" && b.Text != "" {
-				parts = append(parts, b.Text)
-			}
-		}
-		return truncatePreview(strings.Join(parts, " "))
+		return truncatePreview(messageText(m))
 	}
 	return ""
+}
+
+// messageText returns a message's text, joining text blocks of multi-modal
+// messages and skipping image blocks.
+func messageText(m llmtypes.Message) string {
+	if m.Content != "" {
+		return m.Content
+	}
+	var parts []string
+	for _, b := range m.ContentBlocks {
+		if b.Type == "text" && b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // Ensure InstrumentedProvider implements LLMProvider interface
