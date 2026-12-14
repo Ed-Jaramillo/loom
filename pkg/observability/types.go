@@ -103,6 +103,13 @@ type Span struct {
 	// child span can inherit it in StartSpan without racing on a concurrent
 	// SetAttribute on the parent. A Span must not be copied by value.
 	sessionID atomic.Pointer[string]
+
+	// privacy is the export privacy configuration of the tracer that made the
+	// span (OTelTracer, HawkTracer), so record-time previews follow the same
+	// rules as export. Nil means the tracer has none; previews then remove
+	// credentials and PII. See Span.RedactPreview. Read-only, owned by the
+	// tracer.
+	privacy *PrivacyConfig
 }
 
 // IsRecording reports whether the span came from a tracer that keeps spans. It

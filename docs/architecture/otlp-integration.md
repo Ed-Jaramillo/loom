@@ -103,7 +103,7 @@ cmd/looms/config.go               ✅  OTLPEndpoint / OTLPHeaders fields on Obse
 cmd/looms/cmd_serve.go            ✅  case "otel": branch in tracer switch
 pkg/observability/auto_select.go  ✅  TracerModeOTel constant + env-aware selection
 pkg/agent/agent.go                ✅  agent.chat prompt and completion previews bounded to 200 runes
-pkg/agent/tool_span.go            ✅  tool span input.value / output.value, redacted and bounded (RedactPreviewWhole)
+pkg/agent/tool_span.go            ✅  tool span input.value / output.value, redacted and bounded (Span.RedactPreviewWhole)
 pkg/llm/instrumented_provider.go  ✅  LLM span previews, input.value and tool-call output.value, redacted and bounded (RedactPreview)
 ```
 
@@ -994,7 +994,9 @@ enable `PrivacyConfig` is tracked in
 [#716](https://github.com/teradata-labs/loom/issues/716)). The record-time
 fields (`message.preview`, `response.preview`, `recall.query`, the
 `llm.thinking` event `content`, and `turn.llm_response` `response_preview`
-and `thinking`) are redacted before any tracer sees them, Hawk included.
+and `thinking`) are redacted with both rules when they are written, because
+these Hawk tracers have a zero-value `Privacy` (see
+[Record-time previews and local storage](#record-time-previews-and-local-storage)).
 Every other attribute and the status message go to Hawk from these binaries
 unredacted, as on `main`. The Hawk export behaviour described above applies
 only to code that sets `HawkConfig.Privacy` itself.
@@ -1028,14 +1030,17 @@ value (`connect(password=…)`) are taken as one slice; building them one at a
 time made `password=x` followed by 100,000 `)` allocate about 10 GB.
 
 `AllowedAttributes` bypasses both rules of the export-time pass for the named
-span or event attribute. The record-time previews Loom writes are already
-redacted when they are written, so allow-listing one of their keys
+span or event attribute. The record-time previews Loom writes
 (`message.preview`, `response.preview`, `recall.query`, the `llm.thinking`
-content and the `turn.llm_response` fields) does not export it unredacted
-(making record-time redaction follow `PrivacyConfig` is tracked in
-[#721](https://github.com/teradata-labs/loom/issues/721)). `query.preview`,
-the workflow prompt attributes and any attribute an embedder sets directly are
-not redacted at record time, so allow-listing them exports them as written
+content and the `turn.llm_response` fields) follow the same list when they are
+written: on a span from `OTelTracer`, or from a `HawkTracer` whose `Privacy`
+turns on a rule or lists an allowed attribute, an allow-listed preview key is
+only truncated, so it is exported unredacted. A span from a tracer without
+privacy settings keeps both rules for these previews (see
+[Record-time previews and local storage](#record-time-previews-and-local-storage)).
+`query.preview`, the workflow prompt attributes and any attribute an embedder
+sets directly are not redacted at record time, so allow-listing them exports
+them as written
 (redacting the first two at record time is tracked in
 [#725](https://github.com/teradata-labs/loom/issues/725)).
 It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
@@ -1069,9 +1074,19 @@ redacts first with `RedactWindow`, which is the redaction step of
 returns them, and the caller truncates the result. A producer that truncates
 first exports the head of a credential, card number or email address that
 crosses its cut, because the exporter cannot recognize the fragment.
-Record-time redaction happens before the span reaches a tracer, so these
-previews are redacted for every tracer, including Hawk and the embedded
-tracer, whatever their privacy settings.
+These call sites redact through the span (`Span.RedactPreview`,
+`Span.RedactPreviewWhole` and `Span.RedactWindow`, with the attribute or event field key), so they follow
+the `PrivacyConfig` of the tracer that made the span: `RedactCredentials` and
+`RedactPII` choose the rules, and a key in `AllowedAttributes` is only
+truncated, as at export. `OTelTracer` gives its spans its privacy settings.
+`HawkTracer` does so only when its `Privacy` turns on a rule or lists an
+allowed attribute: the Hawk tracers the shipped binaries build have a
+zero-value `Privacy` ([#716](https://github.com/teradata-labs/loom/issues/716)),
+and their previews keep both rules rather than export unredacted. A span from a
+tracer without privacy settings (the embedded tracer, the mock tracer, a
+`Tracer` from outside the package) gets both rules. The package
+functions `RedactPreview`, `RedactPreviewWhole` and `RedactWindow` always
+apply both rules.
 
 Two producers still truncate before export and can leave such a fragment:
 `query.preview` in `pkg/fabric` (500 bytes) and the workflow prompt
@@ -1146,9 +1161,11 @@ drops spans: `Span.IsRecording()` is false only for nil spans and spans from
 
 Bounds and redaction:
 
-- Every value above goes through `RedactPreview` / `RedactPreviewWhole`:
-  credentials and PII are redacted in the first 4,096 runes, then up to 200
-  redacted runes are kept, plus `…` when the value was longer.
+- Every value above goes through `Span.RedactPreview` /
+  `Span.RedactPreviewWhole` with its attribute key, so it follows the
+  tracer's `PrivacyConfig` as described above: credentials and PII are
+  redacted in the first 4,096 runes, then up to 200 redacted runes are kept,
+  plus `…` when the value was longer.
 - Pattern redaction does not find every secret: an opaque value under a key
   that does not name a credential is exported as it is.
 - A value that cannot be encoded as JSON is not exported. The span gets an

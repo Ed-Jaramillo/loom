@@ -555,13 +555,14 @@ const maxPreviewRunes = observability.DefaultMaxContentLength
 
 // redactPreview builds every content preview on LLM spans. Tests replace it
 // to count preview work.
-var redactPreview = observability.RedactPreview //nolint:gochecknoglobals
+var redactPreview = (*observability.Span).RedactPreview //nolint:gochecknoglobals
 
-// truncatePreview redacts credentials and PII before bounding content exported
-// to observability backends, so sensitive values crossing the truncation edge
-// do not leak fragments.
-func truncatePreview(content string) string {
-	return redactPreview(content)
+// truncatePreview redacts content before bounding it, so sensitive values
+// crossing the truncation edge do not leak fragments. The redaction follows
+// the privacy settings of the tracer that made span, for the attribute key
+// the preview is recorded under.
+func truncatePreview(span *observability.Span, key, content string) string {
+	return redactPreview(span, key, content)
 }
 
 // Span attributes for the content of an LLM call. input.value and output.value
@@ -583,7 +584,7 @@ const (
 // newInputPreview).
 //
 // Nothing is built for a span that is not exported. A preview is redacted
-// before it is bounded, which runs every credential and PII pattern over up
+// before it is bounded, which runs the credential and PII patterns over up
 // to observability.RedactionWindowRunes runes; the truncation it replaced only
 // counted runes. Every LLM call goes through this wrapper, also when tracing
 // is off (NoOpTracer), so the unguarded call would add that cost to each call
@@ -592,12 +593,14 @@ func setRequestPreviews(span *observability.Span, messages []llmtypes.Message) {
 	if !span.IsRecording() {
 		return
 	}
-	if preview := lastUserMessagePreview(messages); preview != "" {
-		span.SetAttribute("message.preview", preview)
+	if text, ok := lastUserMessageText(messages); ok {
+		if preview := truncatePreview(span, "message.preview", text); preview != "" {
+			span.SetAttribute("message.preview", preview)
+		}
 	}
 	// Set even when empty: a call with no new input must not show a stale
 	// user message as its input.
-	span.SetAttribute(attrInputValue, newInputPreview(messages))
+	span.SetAttribute(attrInputValue, newInputPreview(span, messages))
 }
 
 // setResponsePreviews records the response's content previews on span: its
@@ -610,18 +613,18 @@ func setResponsePreviews(span *observability.Span, resp *llmtypes.LLMResponse) {
 	if !span.IsRecording() || resp == nil {
 		return
 	}
-	if preview := truncatePreview(resp.Content); preview != "" {
+	if preview := truncatePreview(span, "response.preview", resp.Content); preview != "" {
 		span.SetAttribute("response.preview", preview)
 	}
 	if resp.Thinking != "" {
 		span.AddEvent("llm.thinking", map[string]interface{}{
-			"content": truncatePreview(resp.Thinking),
+			"content": truncatePreview(span, "content", resp.Thinking),
 		})
 	}
 	if len(resp.ToolCalls) == 0 {
 		return
 	}
-	output, failedTool := toolCallOutputPreview(resp)
+	output, failedTool := toolCallOutputPreview(span, resp)
 	if failedTool != "" {
 		span.AddEvent(eventPreviewOmitted, map[string]interface{}{
 			"attribute": attrOutputValue,
@@ -633,16 +636,16 @@ func setResponsePreviews(span *observability.Span, resp *llmtypes.LLMResponse) {
 	span.SetAttribute(attrOutputValue, output)
 }
 
-// lastUserMessagePreview returns the redacted, bounded preview of the last
-// user message. For multi-modal messages it joins the text blocks, skipping
-// image blocks.
-func lastUserMessagePreview(messages []llmtypes.Message) string {
+// lastUserMessageText returns the text of the last user message, and whether
+// there is a user message. For multi-modal messages it concatenates text
+// blocks, skipping image blocks.
+func lastUserMessageText(messages []llmtypes.Message) (string, bool) {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == "user" {
-			return redactPreview(messageText(messages[i]))
+			return messageText(messages[i]), true
 		}
 	}
-	return ""
+	return "", false
 }
 
 // newInputPreview returns the redacted, bounded preview of the input the model
@@ -652,7 +655,7 @@ func lastUserMessagePreview(messages []llmtypes.Message) string {
 // message is rendered as its text, as message.preview is; several messages, or
 // one that is not a user message (a tool result), are rendered one per line as
 // "role: text". It returns "" when there is no new input.
-func newInputPreview(messages []llmtypes.Message) string {
+func newInputPreview(span *observability.Span, messages []llmtypes.Message) string {
 	start := len(messages)
 	for start > 0 && messages[start-1].Role != "assistant" {
 		start--
@@ -667,13 +670,13 @@ func newInputPreview(messages []llmtypes.Message) string {
 	case len(newest) == 0:
 		return ""
 	case len(newest) == 1 && newest[0].Role == "user":
-		return redactPreview(messageText(newest[0]))
+		return truncatePreview(span, attrInputValue, messageText(newest[0]))
 	}
 	lines := make([]string, 0, len(newest))
 	for _, m := range newest {
 		lines = append(lines, m.Role+": "+messageText(m))
 	}
-	return redactPreview(strings.Join(lines, "\n"))
+	return truncatePreview(span, attrInputValue, strings.Join(lines, "\n"))
 }
 
 // messageText returns a message's text: its Content, else its text blocks
@@ -696,7 +699,7 @@ func messageText(m llmtypes.Message) string {
 // JSON). If a call's arguments cannot be encoded as JSON, it returns "" and
 // that call's tool name: the preview is left out rather than filled with Go
 // formatting of the raw value.
-func toolCallOutputPreview(resp *llmtypes.LLMResponse) (preview, failedTool string) {
+func toolCallOutputPreview(span *observability.Span, resp *llmtypes.LLMResponse) (preview, failedTool string) {
 	lines := make([]string, 0, len(resp.ToolCalls)+1)
 	if resp.Content != "" {
 		lines = append(lines, resp.Content)
@@ -708,7 +711,7 @@ func toolCallOutputPreview(resp *llmtypes.LLMResponse) (preview, failedTool stri
 		}
 		lines = append(lines, tc.Name+"("+string(args)+")")
 	}
-	return redactPreview(strings.Join(lines, "\n")), ""
+	return truncatePreview(span, attrOutputValue, strings.Join(lines, "\n")), ""
 }
 
 // Ensure InstrumentedProvider implements LLMProvider interface

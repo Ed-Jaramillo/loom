@@ -242,9 +242,9 @@ func TestInstrumentedProvider_UnserializableToolArgumentsOmitOutput(t *testing.T
 func TestInstrumentedProvider_NoPreviewWorkForNoOpTracer(t *testing.T) {
 	builds := 0
 	original := redactPreview
-	redactPreview = func(s string) string {
+	redactPreview = func(span *observability.Span, key, s string) string {
 		builds++
-		return original(s)
+		return original(span, key, s)
 	}
 	t.Cleanup(func() { redactPreview = original })
 

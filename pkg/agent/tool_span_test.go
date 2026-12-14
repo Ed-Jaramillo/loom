@@ -135,7 +135,7 @@ func TestToolOutputPreview(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := toolOutputPreview(tt.result, tt.err)
+			got, ok := toolOutputPreview(nil, tt.result, tt.err)
 			assert.True(t, ok)
 			assert.Equal(t, tt.want, got)
 		})
@@ -182,9 +182,9 @@ func TestRecordToolSpanOutcome(t *testing.T) {
 func TestToolSpanPreviews_SkippedWhenSpanIsNotRecorded(t *testing.T) {
 	builds := 0
 	original := redactToolPreview
-	redactToolPreview = func(s string) (string, bool) {
+	redactToolPreview = func(span *observability.Span, key, s string) (string, bool) {
 		builds++
-		return original(s)
+		return original(span, key, s)
 	}
 	t.Cleanup(func() { redactToolPreview = original })
 
@@ -213,6 +213,6 @@ func BenchmarkToolOutputPreview_1MBJSON(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = toolOutputPreview(result, nil)
+		_, _ = toolOutputPreview(nil, result, nil)
 	}
 }

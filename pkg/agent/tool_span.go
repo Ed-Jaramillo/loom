@@ -40,9 +40,11 @@ const (
 )
 
 // redactToolPreview builds every content preview on tool spans: credentials
-// and PII are removed, then the text is bounded, and it reports whether the
-// preview holds the whole value. Tests replace it to count preview work.
-var redactToolPreview = observability.RedactPreviewWhole //nolint:gochecknoglobals
+// and PII are removed under the privacy settings of the tracer that made the
+// span (see observability.Span.RedactPreview), then the text is bounded, and
+// it reports whether the preview holds the whole value. Tests replace it to
+// count preview work.
+var redactToolPreview = (*observability.Span).RedactPreviewWhole //nolint:gochecknoglobals
 
 // setToolSpanInput records the call on an agent.tool_execution span: the tool
 // name, the OTel GenAI operation and call ID, and the arguments as canonical
@@ -69,7 +71,7 @@ func setToolSpanInput(span *observability.Span, call ToolCall) {
 		omitToolPreview(span, attrToolInputValue)
 		return
 	}
-	in, whole := redactToolPreview(string(raw))
+	in, whole := redactToolPreview(span, attrToolInputValue, string(raw))
 	span.SetAttribute(attrToolInputValue, in)
 	if whole && json.Valid([]byte(in)) {
 		span.SetAttribute(attrToolInputMimeType, mimeTypeJSON)
@@ -95,7 +97,7 @@ func recordToolSpanOutcome(span *observability.Span, result *shuttle.Result, err
 	if !span.IsRecording() {
 		return
 	}
-	out, ok := toolOutputPreview(result, err)
+	out, ok := toolOutputPreview(span, result, err)
 	switch {
 	case !ok:
 		omitToolPreview(span, attrToolOutputValue)
@@ -112,7 +114,7 @@ func recordToolSpanOutcome(span *observability.Span, result *shuttle.Result, err
 // nothing to show (no result, or no data), and ok false when the data cannot
 // be encoded as JSON: the preview is then left out rather than filled with Go
 // formatting of the raw value.
-func toolOutputPreview(result *shuttle.Result, err error) (preview string, ok bool) {
+func toolOutputPreview(span *observability.Span, result *shuttle.Result, err error) (preview string, ok bool) {
 	var raw string
 	switch {
 	case err != nil:
@@ -134,7 +136,7 @@ func toolOutputPreview(result *shuttle.Result, err error) (preview string, ok bo
 			raw = string(b)
 		}
 	}
-	preview, _ = redactToolPreview(raw)
+	preview, _ = redactToolPreview(span, attrToolOutputValue, raw)
 	return preview, true
 }
 
