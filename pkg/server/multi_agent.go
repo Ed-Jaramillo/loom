@@ -3240,6 +3240,13 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 					// Use the parent context directly (no timeout) to allow sub-agent full time to process
 					// The agent's own config has max_turns and timeout_seconds configured
 					err = s.chatInjected(ctx, ctx, ag, sessionID, allMessages, 0)
+					// Logged only when a Chat ran: a wake-up that finds no message,
+					// or a prompt that never reached the session, is not LLM traffic.
+					if !injectNotDelivered(err) {
+						s.logger.Info("Sub-agent Chat() completed",
+							zap.String("agent", agentID),
+							zap.Bool("has_error", err != nil))
+					}
 
 					if injectNotDelivered(err) {
 						// The prompt never reached the session (busy, or the
@@ -3284,9 +3291,6 @@ func (s *MultiAgentServer) runWorkflowSubAgent(ctx context.Context, ag *agent.Ag
 					zap.String("agent", agentID))
 			}
 
-			s.logger.Info("Sub-agent Chat() completed",
-				zap.String("agent", agentID),
-				zap.Bool("has_error", err != nil))
 
 			if err != nil {
 				s.logger.Warn("Workflow sub-agent message check failed",
