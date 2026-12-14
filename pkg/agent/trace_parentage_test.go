@@ -79,7 +79,7 @@ func TestWithSpanContext_PreservesTurnValuesAndIndependentChildren(t *testing.T)
 	parent := &agentContext{
 		Context: context.WithValue(context.Background(), userKey{}, "alice"),
 		session: &Session{ID: "session-one"},
-		tracer: tracer, turnIndex: 12, userMessage: "hello",
+		tracer:  tracer, turnIndex: 12, userMessage: "hello",
 	}
 	parentCtx, root := tracer.StartSpan(parent, "test.root")
 	first := withSpanContext(parent, parentCtx)
