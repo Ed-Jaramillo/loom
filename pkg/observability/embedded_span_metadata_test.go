@@ -15,8 +15,7 @@ func TestEmbeddedSpanMetadataPreservesHierarchy(t *testing.T) {
 		StartTime: start, EndTime: start.Add(123 * time.Microsecond),
 		Attributes: map[string]interface{}{"session.id": "session", "loom.span": "untrusted attribute"},
 	}
-	tracer := &EmbeddedTracer{currentEvalID: "eval"}
-	run := tracer.spanToEvalRun(span)
+	run := spanToEvalRun(span, "eval")
 	var config struct {
 		SessionID string `json:"session.id"`
 		Span      struct {

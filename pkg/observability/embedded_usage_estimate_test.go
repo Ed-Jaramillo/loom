@@ -18,17 +18,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // The embedded store keeps the token count it stored before usage provenance:
 // a stream whose total the client estimated (the chunk count) records the
 // estimate, and a call without reported usage records 0, as before.
 func TestEmbeddedStoreTokenCountWithUsageProvenance(t *testing.T) {
-	tracer, err := NewEmbeddedTracer(&EmbeddedConfig{StorageType: "memory", FlushInterval: 0})
-	require.NoError(t, err)
-	defer func() { _ = tracer.Close() }()
-
 	tests := []struct {
 		name  string
 		attrs map[string]interface{}
@@ -50,7 +45,7 @@ func TestEmbeddedStoreTokenCountWithUsageProvenance(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			run := tracer.spanToEvalRun(&Span{Name: SpanLLMCompletion, Attributes: tt.attrs})
+			run := spanToEvalRun(&Span{Name: SpanLLMCompletion, Attributes: tt.attrs}, "eval")
 			assert.Equal(t, tt.want, run.TokenCount)
 		})
 	}
