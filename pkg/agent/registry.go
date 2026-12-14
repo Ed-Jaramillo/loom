@@ -1134,6 +1134,7 @@ func RegistryAgentConfig(config *loomv1.AgentConfig, skillsConfig *skills.Skills
 			}
 			agentConfig.PatternConfig = patternCfg
 		}
+		agentConfig.OutputVerification = outputVerificationFromBehavior(b)
 	}
 	if config.Llm != nil {
 		if config.Llm.MaxContextTokens > 0 {
@@ -1211,6 +1212,11 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	// build rather than be dropped quietly.
 	if err := decision.ValidateConfig(config.GetDecision()); err != nil {
 		return nil, fmt.Errorf("agent %q: %w", config.GetName(), err)
+	}
+	// Likewise behavior.output_policy: a field the agent loop cannot honor
+	// fails the build instead of the policy being dropped.
+	if err := ValidateBehaviorOutputPolicy(config.GetBehavior()); err != nil {
+		return nil, fmt.Errorf("invalid behavior config for agent %q: %w", config.GetName(), err)
 	}
 
 	// Create LLM provider from config.

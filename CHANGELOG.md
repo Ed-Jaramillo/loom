@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Agent-Loop Output Verification (`behavior.output_policy`)
+- Final-output verification in the conversation loop: `output_schema` (JSON Schema, deterministic) then `acceptance_criteria` (one no-tools LLM call, strict `PASS`/`FAIL: <reason>` verdict). On failure, feedback is injected and the loop retries, capped at `min(retry_policy.max_retries, 10)`. Exhaustion degrades gracefully (last output + `output_verification: failed` metadata); malformed verdicts fail open (`judge_inconclusive`) and burn no retry. Forced-synthesis answers are not verified (`skipped_budget_exhausted`).
+- New proto field `BehaviorConfig.output_policy` (reuses `OutputPolicy` from collaboration.proto). In this context `validator_agent_id`, `judge_config_id`, and session modes `FRESH`/`ESCALATE` are rejected at config load with pointers to workflow-stage `output_policy`.
+- New shared leaf package `pkg/validation/output` (JSON extraction, schema validation, retry-feedback building with `{{error}}`/`{{previous_output}}`/`{{attempt}}`/`{{max_retries}}` templates, verdict parsing), used by the agent loop. The workflow pipeline keeps its own `pkg/orchestration` validator (`OutputValidator.ValidateAndRetry` with coercion and the cost-ceiling budget gate); moving it onto the shared package is left for a follow-up.
+- The runtime mapping lives in `agent.RegistryAgentConfig`, the builder the registry and `looms serve` share; `agent.ValidateBehaviorOutputPolicy` rejects an unsupported policy in `ValidateAgentConfig`, registry builds and `looms serve` agent loading and reload. The judge call is counted in the turn's usage and billed on the turn's rows like every other call.
+
 #### Maker/Checker Verification (verifier template, pipeline example, guide)
 - `verifier` agent template (`examples/reference/agent-templates/verifier.yaml`): pure checker (no tools, temperature 0.1) returning a strict verdict JSON `{passed, critique, violations[]}`; parameterized by artifact description and verification criteria
 - `maker-checker-pipeline` example workflow: checker stage's verdict enforced deterministically via stage `output_schema` + `retry_policy`

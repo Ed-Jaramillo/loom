@@ -2155,6 +2155,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// meaningful at the model+loop-configuration level. Flows to OTLP as
 	// loom.config.loop_fingerprint and into EvalRun.ConfigurationJSON.
 	span.SetAttribute("config.loop_fingerprint", a.getLoopFingerprint())
+	span.SetAttribute("config.output_verification", a.config.OutputVerification != nil)
 
 	// One turn per session at a time (session_turn_lock.go). Taken after the
 	// span starts so the wait is visible on the turn; a turn that arrives while
@@ -3258,6 +3259,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	var hygieneLast *hygiene.EnforcementOutcome // last outcome, surfaced into Response.Metadata
 	var prevToolNames []string                  // names advertised on this turn's previous provider call; nil before the first
 	var turnUsage Usage                         // every LLM call of this turn, summed
+	var verifState verificationState            // output-verification bookkeeping (behavior.output_policy)
 
 	// Self-healing orchestrator (Tier 1 recovery).
 	var recovery *recoveryOrchestrator
@@ -3973,11 +3975,57 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				continue
 			}
 
+			// Final-output verification (behavior.output_policy). Runs after
+			// hygiene so the post-fixup answer is what gets verified. On
+			// failure with retries remaining, feedback was injected — re-enter
+			// the loop for a revised answer.
+			vRetry, vOutcome := a.runOutputVerification(ctx, session, content, &verifState)
+			if verifState.judged {
+				// The judge call is a call of this turn: count it, and bill it
+				// on the row that carries this answer's cost (the final row, or
+				// the next row after a retry).
+				addUsage(&turnUsage, verifState.judgeUsage)
+				turnCalls++
+				addUsage(&unbilled, verifState.judgeUsage)
+				addUsage(&carried, verifState.judgeUsage)
+			}
+			if vRetry {
+				span.AddEvent("output_verification.retry_injected", map[string]interface{}{
+					"attempt": verifState.attempts,
+					"reason":  preview(verifState.lastError, 200),
+				})
+				continue
+			}
+			switch vOutcome {
+			case verificationPassed:
+				span.AddEvent("output_verification.passed", map[string]interface{}{
+					"attempts": verifState.attempts,
+				})
+			case verificationFailed:
+				span.AddEvent("output_verification.exhausted", map[string]interface{}{
+					"attempts":   verifState.attempts,
+					"last_error": preview(verifState.lastError, 200),
+				})
+			case verificationInconclusive:
+				span.AddEvent("output_verification.judge_inconclusive", nil)
+			}
+			if vOutcome != "" {
+				span.SetAttribute("verification.attempts", verifState.attempts)
+				span.SetAttribute("verification.outcome", string(vOutcome))
+			}
+
 			meta := map[string]interface{}{
 				"turns":           turnCount,
 				"tool_executions": toolExecutionCount,
 				"stop_reason":     llmResp.StopReason,
 				"empty_retried":   emptyRetried,
+			}
+			if vOutcome != "" {
+				meta["output_verification"] = string(vOutcome)
+				meta["output_verification_attempts"] = verifState.attempts
+				if vOutcome == verificationFailed {
+					meta["output_verification_error"] = verifState.lastError
+				}
 			}
 			if hygieneLast != nil {
 				meta["hygiene_policy"] = hygieneLast.Policy.String()
@@ -4783,6 +4831,21 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 
 	addUsage(&turnUsage, finalResp.Usage)
 	turnCalls++
+
+	synthMeta := map[string]interface{}{
+		"turns":           turnCount + 1, // Include synthesis turn
+		"tool_executions": toolExecutionCount,
+		"max_turns_hit":   turnCount >= a.config.MaxTurns,
+		"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
+		"synthesized":     true,
+	}
+	if a.config.OutputVerification != nil {
+		// The synthesized answer is produced after the loop budget is spent;
+		// verifying it could not retry, so verification is skipped — stated,
+		// never silent.
+		synthMeta["output_verification"] = "skipped_budget_exhausted"
+	}
+
 	return &Response{
 		Content:        content,
 		Usage:          finalResp.Usage,
@@ -4791,13 +4854,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 		TurnLLMCalls:   turnCalls,
 		ToolExecutions: allToolExecutions,
 		Thinking:       finalResp.Thinking,
-		Metadata: map[string]interface{}{
-			"turns":           turnCount + 1, // Include synthesis turn
-			"tool_executions": toolExecutionCount,
-			"max_turns_hit":   turnCount >= a.config.MaxTurns,
-			"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
-			"synthesized":     true,
-		},
+		Metadata:       synthMeta,
 	}, nil
 }
 

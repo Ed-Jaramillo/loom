@@ -2487,6 +2487,14 @@ func runServe(cmd *cobra.Command, args []string) {
 					agentOpts = append(agentOpts, agent.WithSystemPrompt(cfg.SystemPrompt))
 				}
 
+				// behavior.output_policy fields the agent loop cannot honor
+				// skip the agent rather than be dropped quietly.
+				if err := agent.ValidateBehaviorOutputPolicy(cfg.Behavior); err != nil {
+					logger.Error("  Invalid behavior config; skipping agent",
+						zap.String("agent", cfg.Name),
+						zap.Error(err))
+					continue
+				}
 				agentCfg := serveAgentConfig(cfg, config.Observability.Enabled)
 
 				// Set PatternsDir from metadata or the server-level default.
@@ -3749,6 +3757,9 @@ func runServe(cmd *cobra.Command, args []string) {
 				return fmt.Errorf("agent %s: %w", name, err)
 			}
 
+			if err := agent.ValidateBehaviorOutputPolicy(agentConfig.Behavior); err != nil {
+				return fmt.Errorf("invalid behavior config for agent %s: %w", agentConfig.Name, err)
+			}
 			cfg := serveAgentConfig(agentConfig, config.Observability.Enabled)
 
 			// Set PatternsDir from metadata or the server-level default.
