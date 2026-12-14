@@ -1936,14 +1936,14 @@ func (a *Agent) getGuidanceMessage(ctx context.Context, key string, vars map[str
 // getErrorMessage loads an error message from PromptRegistry or returns default.
 // Used for structured error messages with context variables.
 // Format: errors.{category}.{type} (e.g., "errors.llm.timeout", "errors.tool_execution.invalid_input")
-//
-//nolint:unused // Infrastructure for future error message integration
 func (a *Agent) getErrorMessage(ctx context.Context, category string, errorType string, vars map[string]interface{}) string {
-	// Try loading from PromptRegistry
+	// Try loading from PromptRegistry. A rendered message that still holds an
+	// uninterpolated {{placeholder}} (a custom prompt referencing a variable
+	// the caller did not supply) is never shown: the fallback runs.
 	if a.prompts != nil {
 		fullKey := fmt.Sprintf("errors.%s.%s", category, errorType)
 		msg, err := a.prompts.Get(ctx, fullKey, vars)
-		if err == nil && msg != "" {
+		if err == nil && msg != "" && !strings.Contains(msg, "{{") {
 			return msg
 		}
 	}
@@ -3959,22 +3959,6 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			a.moveRefusedRowCost(ctx, session, row, span)
 		}
 
-		// HITL park pre-scan (park.go): with park enabled and the batch's
-		// assistant row durable, a batch needing a human decision ends the
-		// turn HERE — before anything executes. A non-durable assistant row
-		// skips parking (a request row must never strand against a missing
-		// batch) and the batch dispatches inline, fail-closed.
-		//
-		// Durable means BOTH: a store exists, and the write to it did not
-		// fail. PersistMessage returns nil when no store is configured, so
-		// assistantPersisted alone reports success for a batch that was never
-		// written anywhere — exactly the stranding this gate exists to stop.
-		if a.hitlPark != nil && assistantPersisted && a.memory.HasStore() {
-			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, turnCalls, tools); parkErr != nil {
-				return nil, parkErr
-			}
-		}
-
 		// Execute tool calls with per-turn cap and deduplication.
 		// MaxIterations limits how many tool calls are executed from a single
 		// LLM response. Excess calls get "turn_limit_exceeded" error results.
@@ -4004,6 +3988,27 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			stepIndex:          thisStep,
 			parkableTail:       a.hitlPark != nil && assistantPersisted && a.memory.HasStore(),
 			batchIDCount:       batchIDCount,
+			answeredCalls:      truncatedToolCallIndexes(llmResp, tools),
+			outputTokens:       llmResp.Usage.OutputTokens,
+		}
+
+		// HITL park pre-scan (park.go): with park enabled and the batch's
+		// assistant row durable, a batch needing a human decision ends the
+		// turn HERE — before anything executes. Cut-off calls in answeredCalls
+		// are skipped by the pre-scan and recorded on the park request so
+		// ResumeChat writes their OUTPUT_TRUNCATED rows in batch order. A
+		// non-durable assistant row skips parking (a request row must never
+		// strand against a missing batch) and the batch dispatches inline,
+		// fail-closed.
+		//
+		// Durable means BOTH: a store exists, and the write to it did not
+		// fail. PersistMessage returns nil when no store is configured, so
+		// assistantPersisted alone reports success for a batch that was never
+		// written anywhere — exactly the stranding this gate exists to stop.
+		if a.hitlPark != nil && assistantPersisted && a.memory.HasStore() {
+			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, turnCalls, tools, st.answeredCalls); parkErr != nil {
+				return nil, parkErr
+			}
 		}
 
 		a.dispatchBatch(ctx, session, llmResp.ToolCalls, st)
@@ -4087,6 +4092,8 @@ type batchState struct {
 	turnToolCount   int
 	turnDedup       map[string]*shuttle.Result
 	pendingSidecars []Message
+	answeredCalls   map[int]bool
+	outputTokens    int
 
 	stepIndex int // the execution-event-log step this batch's calls are recorded under
 	// stepErr is set when stepIndex could not be resolved. No call may be
