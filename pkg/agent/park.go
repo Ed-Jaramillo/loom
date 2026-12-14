@@ -1630,8 +1630,11 @@ func (a *Agent) completeParkedBatch(ctx Context, sess *Session, batch Message, r
 		tools = nil
 	}
 	var recovery *recoveryOrchestrator
-	_, span := ctx.Tracer().StartSpan(ctx, "agent.resume_batch")
+	batchCtx, span := ctx.Tracer().StartSpan(ctx, "agent.resume_batch")
 	defer ctx.Tracer().EndSpan(span)
+	// Approved/resumed tools run within their real batch span, not as
+	// siblings under agent.conversation.resume.
+	ctx = withSpanContext(ctx, batchCtx)
 	if a.config.EnableSelfHealing {
 		recovery = newRecoveryOrchestrator(a.config.RecoveryConfig, span)
 	}
