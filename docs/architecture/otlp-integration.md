@@ -18,6 +18,7 @@ Architecture for exporting Loom traces via OpenTelemetry Protocol (OTLP), enabli
 - [Components](#components)
   - [OTelTracer](#oteltracer)
   - [Attribute Translation Layer](#attribute-translation-layer)
+  - [Usage and Cost Provenance](#usage-and-cost-provenance)
   - [OTelConfig](#otelconfig)
   - [Auto-Select Extension](#auto-select-extension)
 - [Key Interactions](#key-interactions)
@@ -102,8 +103,9 @@ pkg/observability/otel_test.go    ✅  Unit tests, including exported parent lin
 cmd/looms/config.go               ✅  OTLPEndpoint / OTLPHeaders fields on ObservabilityConfig
 cmd/looms/cmd_serve.go            ✅  case "otel": branch in tracer switch
 pkg/observability/auto_select.go  ✅  TracerModeOTel constant + env-aware selection
-pkg/agent/agent.go                ✅  prompt and completion previews bounded to 200 runes
-pkg/llm/instrumented_provider.go  ✅  prompt and completion previews bounded to 200 runes
+pkg/agent/agent.go                ✅  agent.chat prompt and completion previews bounded to 200 runes
+pkg/agent/tool_span.go            ✅  tool span input.value / output.value, redacted and bounded (Span.RedactPreviewWhole)
+pkg/llm/instrumented_provider.go  ✅  LLM span previews, input.value and tool-call output.value, redacted and bounded (RedactPreview)
 ```
 
 ### Key Insight: SpanExporter Already Exists
@@ -289,6 +291,92 @@ default        → SpanKindInternal
 
 **Rationale**: Span kind affects how backends display latency and error rates. LLM and backend calls are modelled as client calls because they initiate outbound I/O with measurable latency.
 
+### Usage and Cost Provenance
+
+**Responsibility**: Record on each `llm.completion` span how every usage counter and the cost were obtained, so that a value the provider never sent is not recorded, or exported, as an exact count or a known cost.
+
+**Files**: `pkg/llm/usage_provenance.go` (types and rules), each provider client under `pkg/llm` (what its response contained), `pkg/llm/instrumented_provider.go` (`recordUsage`), `pkg/observability/embedded.go` (embedded-store fallback).
+
+**Design problem**: `types.Usage` holds plain integers and a float. A response with no usage, a stream that ends without a usage chunk, and a response that reports `0` all produce the same `types.Usage`. Before provenance, `InstrumentedProvider` copied those numbers onto every span, so the exporter mapped them to `gen_ai.usage.*` as exact values. The exporter cannot repair this: it receives the same numbers in every case.
+
+```
+┌──────────────────────────┐   types.Usage (unchanged values)   ┌────────────────────────┐
+│  Provider client         │───────────────────────────────────▶│ Usage consumers        │
+│  (pkg/llm/<provider>)    │                                    │ (turn/session totals,  │
+│                          │   LLMResponse.Metadata             │  budgets, scheduler,   │
+│  decodes the response,   │   llm.usage_reported.<counter>     │  storage, quotas)      │
+│  records which usage     │   llm.usage_unreported.<counter>   └────────────────────────┘
+│  fields were present     │   llm.usage_estimated.<counter>
+│                          │   llm.cost_unpriced / _estimated
+└────────────┬─────────────┘
+             │
+             ▼
+┌──────────────────────────┐   span attributes
+│  InstrumentedProvider    │   reported   → llm.tokens.<counter> = value (0 included)
+│  recordUsage()           │   unreported → llm.usage_unreported.<counter> = true
+│                          │   estimated  → + llm.usage_estimated.<counter> = true
+│                          │                + llm.usage_estimate.<counter> = value
+│                          │   undeclared → previous behaviour
+└────────────┬─────────────┘
+             │
+     ┌───────┴──────────────────────────────┐
+     ▼                                      ▼
+┌──────────────────────────┐   ┌──────────────────────────┐
+│  OTLP exporter           │   │  Embedded store          │
+│  absent counter →        │   │  token_count from        │
+│  no gen_ai.usage.*       │   │  llm.usage_stored_total  │
+│  flags → loom.llm.*      │   │  (types.Usage total)     │
+└──────────────────────────┘   └──────────────────────────┘
+```
+
+**Usage counters**: input, output, total, cache read, cache write. Each maps to one `types.Usage` field and one `llm.tokens.*` attribute. For each counter a client declares one source:
+
+| Source | Meaning | Span |
+|---|---|---|
+| Reported | The decoded response contained the counter's field. A field present with `0` is reported. | `llm.tokens.<counter>` with the value |
+| Unreported | The provider defines the counter; the response did not contain it (absent or `null`). | no `llm.tokens.<counter>`; `llm.usage_unreported.<counter> = true` |
+| Estimated | The client computed the value itself: the stream chunk-count fallback of the OpenAI-compatible, Azure OpenAI, Gemini and Anthropic clients, or a total the client sums over parts some of which were not reported. | as unreported, plus `llm.usage_estimated.<counter> = true` and `llm.usage_estimate.<counter>` = the value |
+| Undeclared | The client says nothing: its provider does not define the counter, or the provider is not a loom client (a test double, a third-party `LLMProvider`). | as before provenance: input, output and total always; cache buckets when non-zero |
+
+**Invariants**:
+
+1. **Presence comes from structure, never from value.** A client decides reported/unreported from the members of the decoded JSON object (`llm.JSONFields`), from nil pointers (Bedrock Converse `TokenUsage`) or from the SDK's field metadata (`respjson.Field.Valid` in the Anthropic SDK). The stream chunk-count fallbacks that predate provenance still fire on a zero or missing total, because they set `types.Usage` values, which stay as they were (invariant 2). When a fallback puts a chunk count in, that counter is marked estimated, unless the provider reported it; when it puts nothing in (no streamed text), the counter keeps the source its field gave it, so a reported zero stays reported.
+6. **A reported value reaches the span even when `types.Usage` holds another figure.** A streaming client builds its provenance from the usage events it received (`llm.UsageReport`), apart from the `types.Usage` it returns. When `types.Usage` holds a figure other than the reported one for a reported counter, the client writes the reported value into the response metadata as `llm.usage_value.<counter>`, and `InstrumentedProvider` records that value as `llm.tokens.<counter>`. Cases: the OpenAI-compatible and Azure OpenAI fallback writes the chunk count over a reported `completion_tokens` when `total_tokens` is absent; Gemini takes `usageMetadata` into `types.Usage` only from a chunk with a total; Anthropic writes each `message_delta`'s output count, so a later delta without one leaves 0; the Bedrock SDK stream takes only the output count from `message_delta`. A cost computed from such a `types.Usage` figure is computed from a count the provider did not report, so it is flagged unpriced.
+2. **`types.Usage` is unchanged.** For every response, tokens, cache buckets, `RateLimitTokens`, `CostUSD` and `CostEstimated` are what the client returned before provenance. The chunk-count estimate stays in `OutputTokens` and `TotalTokens`, and the cost computed from it stays in `CostUSD`. Provenance adds metadata keys only.
+3. **A total is reported only when the provider sent it, or when every component it is computed from was reported.** A client-computed sum is unreported when no part was reported, and estimated otherwise (a part was estimated, or some parts were not reported): the sum is a count the client computed, so it goes under the estimate key. When the provider sent input and output but no total, the sum of the two is reported (`ReportComputedTotal`, `SumSource`); the OpenAI-compatible and Azure OpenAI streams whose usage chunk has no total take this path, and their `types.Usage` total keeps the chunk-count fallback. Gemini does not take it: its total also counts thinking and tool-use prompt tokens that the response may give separately, so a Gemini total without `totalTokenCount` stays estimated.
+4. **Cache-token semantics are unchanged.** Each client splits the prompt between `InputTokens` and the cache buckets as before (see the `types.Usage` comment). A client with no cache parsing (Azure OpenAI, Ollama) declares nothing about the cache buckets.
+5. **No provenance key contains `token`, `secret`, `password` or `key`.** Span credential redaction treats keys containing `token` as possible credentials; the provenance and estimate keys are kept whatever their value.
+
+**Cost provenance**: a client marks a `CostUSD` it computed from usage with the existing flags (`llm.cost_unpriced`, `llm.cost_estimated`, #668), through `llm.MarkCostProvenance`:
+
+| Situation | `llm.cost_unpriced` | `llm.cost_estimated` | `CostUSD` |
+|---|---|---|---|
+| Published rate, every counter the formula uses reported | – | – | computed |
+| Substitute or estimated rate (Anthropic Sonnet 4 card for an unknown model, Azure and OpenAI gpt-4o guess, Gemini 2.5 Flash default, Gemini tier averages for `gemini-3-pro` and `gemini-2.5-pro` outside the catalog (estimated), Mistral large, HuggingFace 1/1, the HuggingFace `Qwen/Qwen2.5-72B-Instruct` rate documented as an estimate, ReportUnpriced creator median) | true | true | computed |
+| No rate (uncatalogued Bedrock model, ReportUnpriced with no priced catalog model) | true | – | 0 ("unknown") |
+| A counter the formula uses is unreported or estimated, or `types.Usage` holds a figure other than its reported value (invariant 6) | true | – | computed, unchanged |
+| Free local model (Ollama) | – | – | 0 (known) |
+| Cost reported by the provider or gateway | – | – | reported |
+
+Mistral and HuggingFace declare no cache counter: their APIs define none. The counters "the formula uses" differ by client: the OpenAI-compatible, Anthropic and Bedrock formulas price the cache buckets separately, so an unreported cache counter makes their cost unknown; the Azure OpenAI, Gemini, Mistral and HuggingFace formulas price the whole prompt and the output, so only those two counters count.
+
+**Trade-offs**:
+
+- **Metadata flags instead of presence in `types.Usage`.** Pointer fields or a presence bitmask in `types.Usage` would be exact, but every client and every consumer of `types.Usage` would change, and every summation would need a rule for unknown parts. Flags in `LLMResponse.Metadata` reach the span, which is where the problem is, and leave the consumers unchanged.
+- **The estimate stays in `types.Usage`.** Removing the chunk count from `OutputTokens` would make the computed cost `0`, so budgets and session totals would count the call as free. Keeping it, and keeping it off the span as a token count, prevents both errors.
+- **Strict presence on optional fields.** OpenAI's `prompt_tokens_details`, Gemini's `cachedContentTokenCount` (omitted when zero) and the Converse cache members are optional in their APIs. An absent optional field is still unreported, because loom does not infer a value from absence. A consequence: a client whose cost formula prices the cache buckets marks its cost unpriced when the response carries no cache figure (for example a Converse model without prompt caching, or an OpenAI-compatible server that sends no `prompt_tokens_details`).
+- **Undeclared counters keep the old behaviour.** A provider that does not declare provenance is recorded as before, so test doubles and third-party providers are not affected.
+
+**Compatibility limits**:
+
+- A reader of span attributes that treats an absent counter as `0` sees the same value as before for a response without usage. For partial usage, a total that a client sums from parts some of which were not reported moves from `llm.tokens.total` to `llm.usage_estimate.total`, so such a reader sees `0` there unless it reads the estimate key. A total the client sums from reported parts (a stream whose usage chunk has input and output but no total) is now on the span as `llm.tokens.total`, where it was absent before.
+- The embedded store keeps its stored token count. It reads `llm.usage_stored_total`, the total in `types.Usage` as `llm.tokens.total` carried it before provenance, so a reported total that differs from `types.Usage.TotalTokens` (invariant 6: an Anthropic stream whose later delta carries no output count, a Bedrock SDK stream whose `message_delta` carries input or cache counts) does not change the stored count or the aggregates over it. It falls back to `llm.tokens.total`, then `llm.usage_estimate.total`. Its `token_count` column is `NOT NULL` and still stores `0` for a span without usage, as before. `llm.usage_stored_total` contains no `token` segment, so credential redaction keeps it.
+- Keeping `types.Usage` unchanged prevents new cost regressions. It does not change how budget and quota consumers treat an unknown cost already on `main` (an unpriced Bedrock call has `CostUSD = 0`); what a budget does with a flagged cost is tracked in #235.
+- The `llm.call.completed` and `stream.completed` span events follow the same rule: an unreported or estimated count is left out of the event. The token metrics (`llm.tokens.input`, `llm.tokens.output`, cache metrics) and `llm.streaming.throughput` still read `types.Usage`: they are summed by metric consumers, and changing them would change those sums.
+- Agent-level usage (the `conversation_loop` events and the `conversation.*` totals) sums `types.Usage` and does not read provenance.
+- The legacy Bedrock `InvokeModelWithResponseStream` path (`chatStreamDisabled`) and the Converse stream path are disabled; the Converse "stream" falls back to `Chat`, which declares provenance.
+
+
 
 ### OTelConfig
 
@@ -307,6 +395,7 @@ OTelConfig
   FlushInterval  time.Duration     // BatchSpanProcessor flush interval (default: 5s)
   MaxBatchSize   int               // BatchSpanProcessor batch size (default: 512)
   Privacy        PrivacyConfig     // PII redaction (reused from HawkTracer)
+  Recorder       *EvalRunRecorder  // optional local eval_runs record (nil = none)
 ```
 
 **Standard OTel environment variable support** (resolved automatically if config fields are empty):
@@ -466,6 +555,8 @@ OTelConfig
   FlushInterval  time.Duration     BatchSpanProcessor schedule delay. Default: 5s.
   MaxBatchSize   int               BatchSpanProcessor max export batch size. Default: 512.
   Privacy        PrivacyConfig     Reused from HawkTracer. PII + credential redaction.
+  Recorder       *EvalRunRecorder  Optional. Writes each span as an eval_runs row before
+                                   redaction; flushed on Flush, closed on Shutdown.
 ```
 
 **Invariants**:
@@ -493,8 +584,12 @@ Loom attribute keys (`pkg/observability/instrumentation.go`, `pkg/llm/instrument
 | `llm.tokens.cache_write` | `gen_ai.usage.cache_write.input_tokens` (LLM spans) | |
 | `llm.tokens.total` | `gen_ai.usage.total_tokens` (LLM spans) | recomputed as normalized input + output; a compatibility key the pinned registry does not define. `loom.llm.tokens.total` when not computable |
 | `llm.tokens.input_includes_cache` | `loom.llm.tokens.input_includes_cache` | declares the input semantics; read by the exporter |
-| `llm.cost.usd` | `gen_ai.usage.cost` (LLM spans) | also derives `llm.cost.total` |
-| `message.preview`, `response.preview` | `gen_ai.prompt`, `gen_ai.completion` | Opik's Input/Output columns; also derive `input.value`, `output.value` |
+| `llm.cost.usd` | `gen_ai.usage.cost` (LLM spans) | also derives `llm.cost.total`; `loom.llm.cost.usd` when the call is unpriced and not estimated |
+| `llm.cost_unpriced`, `llm.cost_estimated` | `loom.llm.cost_unpriced`, `loom.llm.cost_estimated` | cost provenance set by the client; read by the exporter |
+| `message.preview`, `response.preview` | `gen_ai.prompt`, `gen_ai.completion` | Opik's Input/Output columns; also derive `input.value`, `output.value` where the span does not set them |
+| `input.value`, `output.value`, `input.mime_type` | unchanged | set explicitly on `llm.completion` and `agent.tool_execution` spans; see [LLM and tool span content](#llm-and-tool-span-content) |
+| `gen_ai.operation.name`, `gen_ai.tool.call.id` | unchanged | `execute_tool` and the call ID on `agent.tool_execution` spans |
+| `success`, `execution_time_ms` (tool spans) | `loom.success` (bool), `loom.execution_time_ms` (int) | exported as strings before #645; see the migration note below |
 | `tool.name` | `gen_ai.tool.name` and `tool.name` | `tool.name` is the OpenInference key naming a TOOL span's tool |
 | `mcp.tool.name`, `mcp.tool.args` | `gen_ai.tool.name`, `gen_ai.tool.call.arguments` | |
 | `mcp.server.name`, `mcp.server.version` | `server.address`, `server.version` | OTel RPC semconv |
@@ -668,10 +763,20 @@ The pinned GenAI registry defines `gen_ai.usage.input_tokens` as the prompt tota
 - **Completion** (`llm.token_count.completion`): explicit value, else explicit `gen_ai.usage.output_tokens`, else `llm.tokens.output`.
 - **Total** (`llm.token_count.total`): explicit value; else prompt + completion when both are known, using the values chosen above.
 - **Cache details** (`llm.token_count.prompt_details.cache_read` / `.cache_write`): the reported bucket values.
-- **Cost** (`llm.cost.total`): explicit value, else `llm.cost.usd`.
+- **Cost** (`llm.cost.total`): explicit value, else `llm.cost.usd` when the cost is known (see "Unknown cost" below).
 - `gen_ai.usage.total_tokens` is recomputed the same way from the `gen_ai.usage.input_tokens` and `.output_tokens` values.
 
 **Missing versus zero**: a count or cost that is not reported is omitted, never exported as `0`. An explicitly reported `0` is exported.
+
+**Unknown cost**: `types.Usage.CostUSD` is a plain number, so a client that cannot price a call still reports `0`. A client that knows this sets `llm.cost_unpriced` on the span, and `llm.cost_estimated` as well when it priced the call at an estimated rate (the median rate of the same creator's catalog models).
+
+| Span | `llm.cost.total` | `gen_ai.usage.cost` |
+|---|---|---|
+| `llm.cost.usd`, no flag | the value (a known `0` stays `0`) | the value |
+| `llm.cost.usd` + `llm.cost_unpriced` + `llm.cost_estimated` | the estimate | the estimate |
+| `llm.cost.usd` + `llm.cost_unpriced`, no estimate | omitted | omitted; the raw `0` exports as `loom.llm.cost.usd` |
+
+Without this rule an unpriced call would be exported as free usage, and a backend that sums cost over a trace would under-count it with no sign of the gap. An explicit `llm.cost.total` or `gen_ai.usage.cost` on the span still wins. A client that prices an unknown model at `0` or at a substitute rate without setting `llm.cost_unpriced` cannot be told apart from a known cost; that is a provider-side limit, not handled by the exporter.
 
 **Explicit values are authoritative**: an explicit `llm.token_count.prompt` of 100 next to counters summing to 10 exports 100, and the derived total uses 100. Only derived counts are guaranteed to equal the component arithmetic.
 
@@ -712,6 +817,19 @@ The mapping is shared by every OTLP backend. Compared with the earlier export, f
 
 `TestExportAttributesUnaffectedOpikKeys` pins the unchanged keys; the changed ones have their own tests in `otel_export_attrs_test.go`. Dashboards keyed on the old names need updating (see the CHANGELOG).
 
+### Loop-Configuration Attributes
+
+Root conversation spans carry the loop configuration so results are attributable at the model + loop-configuration level (the Harness-Bench conclusion — same-model scores swing double digits across harness configurations):
+
+| Attribute | Meaning |
+|---|---|
+| `config.loop_fingerprint` | `v1:<sha256>` over the explicit loop-shape field list (stop conditions, budgets, retry policy, self-healing). Version prefix bumps whenever the field list changes; fingerprints across versions are never comparable. |
+| `config.max_turns`, `config.max_tool_executions`, `config.max_iterations` | Loop stop conditions and per-turn tool cap |
+| `config.max_context_tokens`, `config.output_token_cb_threshold` | Context budget and output-token circuit breaker |
+| `config.self_healing`, `config.retry_max_attempts` | Recovery tier and LLM retry policy |
+
+Model and provider are deliberately **not** part of the fingerprint — they are separate attributes (`llm.provider`, `llm.model`); attribution uses both together. These attributes flow to OTLP as `loom.config.*` (unmapped-key fallback) and into `EvalRun.ConfigurationJSON` via the embedded tracer's span-to-eval conversion, so eval runs are attributable to a specific loop design and loop changes can be A/B-compared with existing infrastructure.
+
 ## Design Trade-offs
 
 ### Decision 1: Full OTelTracer vs. OTLPSpanExporter on EmbeddedTracer
@@ -737,7 +855,7 @@ The mapping is shared by every OTLP backend. Compared with the earlier export, f
 
 **Consequences**:
 - Two code paths to maintain (OTelTracer + optional OTLPSpanExporter)
-- Option A cannot simultaneously write to embedded storage — hybrid mode requires Option B
+- Option A can also keep the embedded `eval_runs` record through an `EvalRunRecorder` (Decision 4); Option B remains the path for exporting spans from `EmbeddedTracer` to non-OTLP stores
 
 ---
 
@@ -778,6 +896,42 @@ The mapping is shared by every OTLP backend. Compared with the earlier export, f
 - gRPC-only backends (rare) are not supported
 - Binary size remains smaller (one exporter package vs. two)
 - Can add `otlptracegrpc` later without breaking the interface
+
+---
+
+### Decision 4: Local eval_runs Record During OTLP Export
+
+**Problem**: `observability.mode` selects exactly one tracer. Analysis and judge workflows read `eval_runs` rows (one per span, Loom-native attribute names in `configuration_json`) from the embedded SQLite store, so switching a deployment to `mode: otel` stops the rows they depend on.
+
+**Chosen approach**: `EvalRunRecorder` holds the storage half of `EmbeddedTracer`: span-to-row conversion, the `evals` row of the process run, the `eval_metrics` flush loop and shutdown. `EmbeddedTracer` delegates to it. `OTelTracer` calls the same recorder from `EndSpan` when `OTelConfig.Recorder` is set. `looms serve` and `looms workflow` set it when `observability.otlp_record_eval_runs: true` (valid only with `storage_type: sqlite`; `sqlite_path` is needed only on an encrypted install, otherwise the rows go to `loom.db` as in embedded mode).
+
+```
+                      OTelTracer.EndSpan(span)
+                               │
+             ┌─────────────────┴──────────────────┐
+             ▼                                    ▼
+   EvalRunRecorder.Record(span)        redactOTelSpan → translateAttrs
+   (as recorded: unredacted,                       │
+    Loom-native keys, unfiltered)                  ▼
+             │                         SDK span → filteringSpanProcessor
+             ▼                                    → BatchSpanProcessor → OTLP
+   {eval_runs row} in SQLite
+```
+
+**Invariants**:
+- For the same span, the row written under `mode: otel` with a recorder equals the row `mode: embedded` writes, except for `id` (each tracer's span ID), `eval_id`, `timestamp` and `execution_time_ms`. Resource attributes are not stored in `eval_runs`. `TestEvalRunRecorder_RowParityWithEmbedded` checks this, and also compares the `evals` row without its `id` and `created_at`.
+- `eval_runs.session_id` is the span's own `session.id` attribute. A span without one gets an empty column; the recorder does not invent an ID. Spans that inherit `session.id` from their parent at start carry the inherited value, including memory spans that end after the turn. Analysis that groups rows into sessions must group by `session_id`, not by row order.
+- One `evals` row groups all spans of a process run (eval ID `loom-session-<unix-seconds>`), as in embedded mode. Concurrent sessions share it.
+- A local write failure is logged and does not stop the export of the same span.
+
+**Shutdown**: `Close` stops the flush loop and waits for it and for `Record` and `Flush` calls already past the closed check, then writes final metrics, marks the eval `completed` and closes the storage. A `Record` after `Close` returns `ErrRecorderClosed`; `Flush` and `Close` after `Close` return nil. `OTelTracer.Shutdown` closes the recorder after the provider.
+
+**Alternatives considered**:
+- **OTLPSpanExporter on `EmbeddedTracer`** (Decision 1, Option B): span identity and parent linkage live in `OTelTracer`; an exporter would rebuild them from UUIDs.
+- **A fan-out tracer** wrapping both tracers: two span ID spaces, so the rows would not carry the exported span ID.
+- **Read eval data back from the trace backend**: adds a network dependency to local analysis and couples it to one backend.
+
+**Consequences**: the recorder writes before redaction, matching `mode: embedded`; operators who enable it keep an unredacted local file next to a redacted export (see Security Considerations). Recording runs on the `EndSpan` path, so a slow SQLite write delays the caller as it does in embedded mode.
 
 
 ## Constraints and Limitations
@@ -979,7 +1133,9 @@ enable `PrivacyConfig` is tracked in
 [#716](https://github.com/teradata-labs/loom/issues/716)). The record-time
 fields (`message.preview`, `response.preview`, `recall.query`, the
 `llm.thinking` event `content`, and `turn.llm_response` `response_preview`
-and `thinking`) are redacted before any tracer sees them, Hawk included.
+and `thinking`) are redacted with both rules when they are written, because
+these Hawk tracers have a zero-value `Privacy` (see
+[Record-time previews and local storage](#record-time-previews-and-local-storage)).
 Every other attribute and the status message go to Hawk from these binaries
 unredacted, as on `main`. The Hawk export behaviour described above applies
 only to code that sets `HawkConfig.Privacy` itself.
@@ -1013,14 +1169,17 @@ value (`connect(password=…)`) are taken as one slice; building them one at a
 time made `password=x` followed by 100,000 `)` allocate about 10 GB.
 
 `AllowedAttributes` bypasses both rules of the export-time pass for the named
-span or event attribute. The record-time previews Loom writes are already
-redacted when they are written, so allow-listing one of their keys
+span or event attribute. The record-time previews Loom writes
 (`message.preview`, `response.preview`, `recall.query`, the `llm.thinking`
-content and the `turn.llm_response` fields) does not export it unredacted
-(making record-time redaction follow `PrivacyConfig` is tracked in
-[#721](https://github.com/teradata-labs/loom/issues/721)). `query.preview`,
-the workflow prompt attributes and any attribute an embedder sets directly are
-not redacted at record time, so allow-listing them exports them as written
+content and the `turn.llm_response` fields) follow the same list when they are
+written: on a span from `OTelTracer`, or from a `HawkTracer` whose `Privacy`
+turns on a rule or lists an allowed attribute, an allow-listed preview key is
+only truncated, so it is exported unredacted. A span from a tracer without
+privacy settings keeps both rules for these previews (see
+[Record-time previews and local storage](#record-time-previews-and-local-storage)).
+`query.preview`, the workflow prompt attributes and any attribute an embedder
+sets directly are not redacted at record time, so allow-listing them exports
+them as written
 (redacting the first two at record time is tracked in
 [#725](https://github.com/teradata-labs/loom/issues/725)).
 It is currently programmatic-only; exposing an allow-list key in `looms.yaml`
@@ -1054,18 +1213,28 @@ redacts first with `RedactWindow`, which is the redaction step of
 returns them, and the caller truncates the result. A producer that truncates
 first exports the head of a credential, card number or email address that
 crosses its cut, because the exporter cannot recognize the fragment.
-Record-time redaction happens before the span reaches a tracer, so these
-previews are redacted for every tracer, including Hawk and the embedded
-tracer, whatever their privacy settings.
+These call sites redact through the span (`Span.RedactPreview`,
+`Span.RedactPreviewWhole` and `Span.RedactWindow`, with the attribute or event field key), so they follow
+the `PrivacyConfig` of the tracer that made the span: `RedactCredentials` and
+`RedactPII` choose the rules, and a key in `AllowedAttributes` is only
+truncated, as at export. `OTelTracer` gives its spans its privacy settings.
+`HawkTracer` does so only when its `Privacy` turns on a rule or lists an
+allowed attribute: the Hawk tracers the shipped binaries build have a
+zero-value `Privacy` ([#716](https://github.com/teradata-labs/loom/issues/716)),
+and their previews keep both rules rather than export unredacted. A span from a
+tracer without privacy settings (the embedded tracer, the mock tracer, a
+`Tracer` from outside the package) gets both rules. The package
+functions `RedactPreview`, `RedactPreviewWhole` and `RedactWindow` always
+apply both rules.
 
 Two producers still truncate before export and can leave such a fragment:
 `query.preview` in `pkg/fabric` (500 bytes) and the workflow prompt
 attributes in `pkg/orchestration` (`pipeline.initial_prompt`,
 `fork_join.prompt`, `swarm.question`, `conditional.condition_prompt`, 100
 bytes). Redacting them at record time would also change what the Hawk and
-embedded tracers store, so they are not changed here. The planned
-input/output instrumentation in
-[#645](https://github.com/teradata-labs/loom/issues/645) will use the helpers.
+embedded tracers store, so they are not changed here. The LLM and tool span input/output content
+([#645](https://github.com/teradata-labs/loom/issues/645), see
+[LLM and tool span content](#llm-and-tool-span-content)) uses the helpers.
 
 Redaction runs every credential and PII pattern over the window, so the
 agent and LLM call sites build no preview for a span from a tracer that
@@ -1092,6 +1261,75 @@ drops spans: `Span.IsRecording()` is false only for nil spans and spans from
   10,000 spans per trace are kept; the root span reports any others in
   `loom.trace.spans_dropped`. Reloading persisted traces is tracked in
   [#649](https://github.com/teradata-labs/loom/issues/649).
+
+### LLM and tool span content
+
+`llm.completion` spans (`Chat` and `ChatStream` in
+`pkg/llm/instrumented_provider.go`):
+
+- `input.value` is the input the model has not seen yet: the non-system
+  messages after the last assistant message. A lone user message is its text;
+  several messages, or a message that is not from the user (a tool result),
+  are one `role: text` line each. System messages (system prompt, session
+  context, memory added for the turn) are left out wherever they appear. A
+  call with no new input sets `input.value` to an empty string, so the
+  exporter does not derive it from a stale `message.preview`.
+- `output.value` is set for a response that calls tools: its text, then one
+  `name(arguments as JSON)` line per call. A text-only response sets no
+  `output.value`; the exporter derives it from `response.preview`.
+- `message.preview` and `response.preview` are still set.
+
+`agent.tool_execution` spans (`pkg/agent/tool_span.go`):
+
+- `input.value` is the call's arguments as JSON with sorted keys.
+  `input.mime_type` is `application/json` only when the redacted arguments are
+  whole and pass `json.Valid`: a truncated value, or one the redactor cut
+  at an unterminated credential, is not marked as JSON.
+- `output.value` is the result data (a string as it is, anything else as
+  JSON), `error: <code>: <message>` for a failed result with a structured
+  error, or `error: <message>` for a Go error that reaches settlement. The
+  tool executor turns most tool errors into a structured `execution_failed`
+  result. A failure without a structured error shows its data; no code is
+  invented. A nil result without an error, or a result without data, sets no
+  `output.value`.
+- `tool.name`, `gen_ai.operation.name` = `execute_tool`, and
+  `gen_ai.tool.call.id` when the call ID is not empty.
+- `success` is a bool and `execution_time_ms` an integer. All settlement
+  paths set them: a normal call, a failed call, and a call whose intent could
+  not be recorded.
+
+Bounds and redaction:
+
+- Every value above goes through `Span.RedactPreview` /
+  `Span.RedactPreviewWhole` with its attribute key, so it follows the
+  tracer's `PrivacyConfig` as described above: credentials and PII are
+  redacted in the first 4,096 runes, then up to 200 redacted runes are kept,
+  plus `…` when the value was longer.
+- Pattern redaction does not find every secret: an opaque value under a key
+  that does not name a credential is exported as it is.
+- A value that cannot be encoded as JSON is not exported. The span gets an
+  `llm.preview.omitted` or `tool.preview.omitted` event that names the
+  attribute (and, on LLM spans, the tool); the event carries no content.
+
+Cost: none of these previews is built for a span that is not exported
+(`Span.IsRecording()` is false for `NoOpTracer` spans). For an exported span,
+encoding tool arguments and results as JSON and joining LLM messages
+processes the whole value before the 4,096-rune redaction window applies; the
+exported preview is still bounded.
+
+Migration: on tool spans `success` changed from the strings `"true"` /
+`"false"` to a bool, and `execution_time_ms` from a decimal string to an
+integer. OTLP exports them as `loom.success` (bool) and
+`loom.execution_time_ms` (int). A dashboard or query that compares them with
+strings must compare with the typed values. Other attributes are unchanged.
+
+### Local eval_runs Record
+
+With `otlp_record_eval_runs: true`, `eval_runs` rows are written **before** export redaction. `configuration_json` holds every span attribute as recorded: message and response previews, tool arguments and results, and any other sensitive value a span carries. Enabling or tightening export redaction does not change this file. The operator is responsible for:
+
+- **Access**: restrict the SQLite file (and its `-wal` / `-shm` files) to the account that runs Loom and the people allowed to read raw agent content.
+- **Retention**: Loom does not expire rows; delete or rotate the file according to the data's retention policy.
+- **Deletion**: removing the file deletes the record; rows for one run can be removed by `eval_id` from `eval_runs`, `eval_metrics` and `evals`.
 
 ### Transport Security
 

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -411,6 +412,43 @@ func TestOrchestrator_FormatActiveSkillsForLLM(t *testing.T) {
 	assert.Contains(t, output, "---", "skills should be separated by ---")
 }
 
+func TestOrchestrator_FormatActiveSkillsForLLM_InvocationArgs(t *testing.T) {
+	skillA := &Skill{
+		Name:  "profile",
+		Title: "Profile",
+		Prompt: SkillPrompt{
+			Instructions: "Profile the given table.",
+		},
+	}
+	orch := newTestOrchestrator(skillA)
+	sessionID := "sess-args"
+
+	// Activated with slash args -> args are surfaced to the LLM once.
+	orch.ActivateSkillWithArgs(sessionID, skillA, "slash_command", "/profile",
+		"summarize demo_user.online_retail", 1.0)
+
+	output := orch.FormatActiveSkillsForLLM(sessionID, 10000)
+	assert.Contains(t, output, "Profile the given table.")
+	assert.Contains(t, output, "### Invocation Request")
+	assert.Contains(t, output, "summarize demo_user.online_retail")
+	assert.Contains(t, output, "Do NOT ask the user")
+
+	// Inject-once: a second format call (a later turn where the skill stays
+	// active but wasn't re-invoked) must NOT re-inject the stale args.
+	output = orch.FormatActiveSkillsForLLM(sessionID, 10000)
+	assert.Contains(t, output, "Profile the given table.")
+	assert.NotContains(t, output, "### Invocation Request")
+	assert.NotContains(t, output, "demo_user.online_retail")
+}
+
+func TestOrchestrator_ActivateSkill_DefaultsEmptyArgs(t *testing.T) {
+	skillA := &Skill{Name: "a", Title: "A", Prompt: SkillPrompt{Instructions: "x"}}
+	orch := newTestOrchestrator(skillA)
+
+	active := orch.ActivateSkill("s", skillA, "test", "", 1.0)
+	assert.Empty(t, active.TriggerArgs, "ActivateSkill must default TriggerArgs to empty")
+}
+
 func TestOrchestrator_FormatActiveSkillsForLLM_TokenBudget(t *testing.T) {
 	// Create a skill with large instructions.
 	bigSkill := &Skill{
@@ -756,4 +794,47 @@ func TestOrchestrator_LogsActivationLifecycle(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected an 'activated' entry for skill-a with trigger=slash; got %v", observed.All())
+}
+
+// TestFormatActiveSkills_TruncatesOversizedSkill covers the case where a single
+// activated skill's body exceeds the entire injection budget. Previously the
+// skill was dropped wholesale, yielding an empty injection — so a discovered
+// and activated skill never reached the model. It must now be truncated to fit
+// (identity + leading instructions preserved) rather than vanishing.
+func TestFormatActiveSkills_TruncatesOversizedSkill(t *testing.T) {
+	lib := NewLibrary(WithSearchPaths())
+	orch := NewOrchestrator(lib)
+
+	orch.ActivateSkill("s", &Skill{
+		Name:   "huge-skill",
+		Title:  "Huge Skill",
+		Prompt: SkillPrompt{Instructions: strings.Repeat("teradata sentiment analysis. ", 400)}, // ~11k chars
+	}, "test", "", 1.0)
+
+	// 200-token budget = 800 chars, far smaller than the skill body.
+	out := orch.FormatActiveSkillsForLLM("s", 200)
+
+	require.NotEmpty(t, out, "oversized single skill must be truncated, not dropped")
+	assert.LessOrEqual(t, len(out), 800, "truncated output must respect the budget")
+	assert.Contains(t, out, "Huge Skill", "skill identity (title) must survive truncation")
+	assert.Contains(t, out, "truncated to fit", "truncation marker must be present")
+	assert.True(t, utf8.ValidString(out), "truncated output must be valid UTF-8")
+}
+
+// TestFormatActiveSkills_FitsWithoutTruncation guards that normal-sized skills
+// within budget are injected verbatim (no marker).
+func TestFormatActiveSkills_FitsWithoutTruncation(t *testing.T) {
+	lib := NewLibrary(WithSearchPaths())
+	orch := NewOrchestrator(lib)
+
+	orch.ActivateSkill("s", &Skill{
+		Name:   "small-skill",
+		Title:  "Small Skill",
+		Prompt: SkillPrompt{Instructions: "Do the thing."},
+	}, "test", "", 1.0)
+
+	out := orch.FormatActiveSkillsForLLM("s", 1000)
+	require.NotEmpty(t, out)
+	assert.Contains(t, out, "Do the thing.")
+	assert.NotContains(t, out, "truncated to fit")
 }

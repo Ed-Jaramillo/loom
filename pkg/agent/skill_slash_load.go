@@ -58,7 +58,7 @@ func (a *Agent) loadSkillFromSlashCommand(ctx context.Context, session *Session,
 		return
 	}
 
-	cmd, _ := skills.ParseSlashCommand(userMessage)
+	cmd, args := skills.ParseSlashCommand(userMessage)
 	if cmd == "" {
 		return
 	}
@@ -131,6 +131,12 @@ func (a *Agent) loadSkillFromSlashCommand(ctx context.Context, session *Session,
 	// allowlist, any UI rendering roles — must not see the two routes
 	// differently.
 	if body, ok := result.Metadata["text_body"].(string); ok && body != "" {
+		// The text after the command ("/profile demo.table") is the user's
+		// request to the skill. The body names it, so the skill uses the
+		// values the user already gave instead of asking for them again.
+		if args != "" {
+			body += skills.FormatInvocationArgs(args)
+		}
 		a.appendMessage(ctx, session, Message{
 			Role:      roleSkillBody,
 			Content:   body,

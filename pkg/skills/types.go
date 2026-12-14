@@ -215,13 +215,18 @@ type SkillToolConfig struct {
 
 // ActiveSkill tracks an activated skill within a session.
 type ActiveSkill struct {
-	Skill        *Skill    `json:"skill"`
-	TriggerType  string    `json:"trigger_type"`
-	TriggerValue string    `json:"trigger_value"`
-	Confidence   float64   `json:"confidence"`
-	ActivatedAt  time.Time `json:"activated_at"`
-	SessionID    string    `json:"session_id"`
-	AgentID      string    `json:"agent_id"`
+	Skill        *Skill `json:"skill"`
+	TriggerType  string `json:"trigger_type"`
+	TriggerValue string `json:"trigger_value"`
+	// TriggerArgs is the free-text the user typed after a slash command on
+	// the turn that activated this skill (e.g. "demo.table"). It is injected
+	// into the skill's LLM context exactly once (on the invoking turn) and
+	// then cleared so later turns don't re-inject stale arguments.
+	TriggerArgs string    `json:"trigger_args,omitempty"`
+	Confidence  float64   `json:"confidence"`
+	ActivatedAt time.Time `json:"activated_at"`
+	SessionID   string    `json:"session_id"`
+	AgentID     string    `json:"agent_id"`
 }
 
 // MatchResult represents the result of matching a skill against user input.

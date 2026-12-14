@@ -31,8 +31,9 @@ import (
 // ui/vercel_ai/response_types.py, which Phoenix 20.22.0 uses verbatim
 // (camelCase on the wire).
 
-// Chunk type names the parser understands. Unknown types are counted and kept
-// as raw samples so a protocol change is visible instead of silent.
+// Chunk type names the parser understands. Unknown types are counted in a
+// bounded type/count sample so a protocol change is visible instead of silent;
+// their content is never kept.
 const (
 	ChunkStart               = "start"
 	ChunkFinish              = "finish"
@@ -108,16 +109,39 @@ type ChatTurn struct {
 	// MessageMetadata is the last message-metadata (or start/finish metadata)
 	// payload, raw. Phoenix puts usage and turnTraceContext here.
 	MessageMetadata json.RawMessage `json:"message_metadata,omitempty"`
-	// ChunkCounts is a histogram of chunk types, including unknown ones.
+	// ChunkCounts is a histogram of chunk types. Its keys are bounded: known
+	// types, "data-*" for all data-<name> chunks, ChunkKeyUnparseable for
+	// payloads that are not JSON, and ChunkKeyUnknown for every chunk of an
+	// unknown type.
 	ChunkCounts map[string]int `json:"chunk_counts"`
-	// UnknownChunkSamples keeps the first few raw chunks of unknown types.
-	UnknownChunkSamples []string `json:"unknown_chunk_samples,omitempty"`
+	// UnknownChunkTypes counts unknown chunk types by name, for at most
+	// StreamParserConfig.MaxUnknownSamples distinct names (each cut to 64
+	// bytes). Chunk content is not kept. ChunkCounts[ChunkKeyUnknown] counts
+	// all unknown chunks, including those of types left out of this sample.
+	UnknownChunkTypes map[string]int `json:"unknown_chunk_types,omitempty"`
 	// Complete is true when a finish, abort or [DONE] marker was seen.
 	Complete bool `json:"complete"`
 	// Bytes is how many bytes of stream were read.
 	Bytes int64 `json:"bytes"`
 	// Truncated is set when the parser stopped at its byte cap.
 	Truncated bool `json:"truncated,omitempty"`
+}
+
+// ChunkCounts keys that are not chunk types.
+const (
+	ChunkKeyUnknown     = "<unknown>"
+	ChunkKeyUnparseable = "<unparseable>"
+	ChunkKeyData        = "data-*"
+	maxChunkTypeBytes   = 64
+)
+
+// knownIgnoredChunks are protocol chunk types the parser recognizes but does
+// not need.
+var knownIgnoredChunks = map[string]bool{
+	"start-step": true, "finish-step": true,
+	"reasoning-start": true, "reasoning-end": true,
+	"source-url": true, "source-document": true, "file": true,
+	"done": true,
 }
 
 // PendingApprovals returns the tool calls still awaiting approval.
@@ -137,7 +161,8 @@ type StreamParserConfig struct {
 	MaxBytes int64
 	// MaxPayloadBytes bounds each kept tool input/output. Zero means 4 KiB.
 	MaxPayloadBytes int
-	// MaxUnknownSamples bounds UnknownChunkSamples. Zero means 8.
+	// MaxUnknownSamples bounds how many distinct unknown chunk types
+	// UnknownChunkTypes keeps. Zero means 8.
 	MaxUnknownSamples int
 	// MaxLineBytes bounds one SSE line. Zero means 1 MiB.
 	MaxLineBytes int
@@ -188,8 +213,8 @@ type rawChunk struct {
 
 // ParseChatStream reads an SSE chat response to its end and returns what it
 // recovered. It returns ErrStreamIncomplete (with the partial turn) when the
-// stream ended without a terminal marker, and the partial turn with
-// Truncated=true when the byte cap was hit.
+// stream ended without a terminal marker, and ErrResponseTooLarge (with the
+// partial turn and Truncated=true) when the stream exceeded MaxBytes.
 func ParseChatStream(r io.Reader, cfg StreamParserConfig) (*ChatTurn, error) {
 	cfg = cfg.withDefaults()
 	turn := &ChatTurn{ChunkCounts: map[string]int{}}
@@ -220,34 +245,41 @@ func ParseChatStream(r io.Reader, cfg StreamParserConfig) (*ChatTurn, error) {
 		}
 		var ch rawChunk
 		if err := json.Unmarshal(payload, &ch); err != nil {
-			turn.ChunkCounts["<unparseable>"]++
-			turn.addUnknownSample(payload, cfg.MaxUnknownSamples)
+			turn.ChunkCounts[ChunkKeyUnparseable]++
 			continue
 		}
-		turn.ChunkCounts[ch.Type]++
 		switch {
-		case ch.Type == ChunkStart:
+		case strings.HasPrefix(ch.Type, "data-"):
+			turn.ChunkCounts[ChunkKeyData]++
+		case knownChunk(ch.Type):
+			turn.ChunkCounts[ch.Type]++
+		default:
+			turn.ChunkCounts[ChunkKeyUnknown]++
+			turn.addUnknownType(ch.Type, cfg.MaxUnknownSamples)
+		}
+		switch ch.Type {
+		case ChunkStart:
 			if ch.MessageID != "" {
 				turn.MessageID = ch.MessageID
 			}
 			if len(ch.MessageMetadata) > 0 {
 				turn.MessageMetadata = append(json.RawMessage(nil), ch.MessageMetadata...)
 			}
-		case ch.Type == ChunkTextDelta:
+		case ChunkTextDelta:
 			text.WriteString(ch.Delta)
-		case ch.Type == ChunkReasoningDelta:
+		case ChunkReasoningDelta:
 			turn.ReasoningChars += len(ch.Delta)
-		case ch.Type == ChunkTextStart, ch.Type == ChunkTextEnd:
+		case ChunkTextStart, ChunkTextEnd:
 			// Boundaries only; text is accumulated from deltas.
-		case ch.Type == ChunkToolInputStart:
+		case ChunkToolInputStart:
 			tc := turn.tool(index, ch.ToolCallID)
 			tc.State = ToolStateInputStreaming
 			tc.ToolName = firstNonEmpty(ch.ToolName, tc.ToolName)
 			tc.ProviderExecuted = boolOr(ch.ProviderExecuted, tc.ProviderExecuted)
 			tc.Dynamic = boolOr(ch.Dynamic, tc.Dynamic)
-		case ch.Type == ChunkToolInputDelta:
+		case ChunkToolInputDelta:
 			turn.tool(index, ch.ToolCallID)
-		case ch.Type == ChunkToolInputAvailable, ch.Type == ChunkToolInputError:
+		case ChunkToolInputAvailable, ChunkToolInputError:
 			tc := turn.tool(index, ch.ToolCallID)
 			tc.ToolName = firstNonEmpty(ch.ToolName, tc.ToolName)
 			tc.Input, tc.InputTruncated = capPayload(ch.Input, cfg.MaxPayloadBytes)
@@ -259,47 +291,41 @@ func ParseChatStream(r io.Reader, cfg StreamParserConfig) (*ChatTurn, error) {
 			} else {
 				tc.State = ToolStateInputAvailable
 			}
-		case ch.Type == ChunkToolOutputAvailable:
+		case ChunkToolOutputAvailable:
 			tc := turn.tool(index, ch.ToolCallID)
 			tc.Output, tc.OutputTruncated = capPayload(ch.Output, cfg.MaxPayloadBytes)
 			if ch.Preliminary == nil || !*ch.Preliminary {
 				tc.State = ToolStateOutputAvailable
 			}
-		case ch.Type == ChunkToolOutputError:
+		case ChunkToolOutputError:
 			tc := turn.tool(index, ch.ToolCallID)
 			tc.State = ToolStateOutputError
 			tc.ErrorText = ch.ErrorText
-		case ch.Type == ChunkToolApprovalRequest:
+		case ChunkToolApprovalRequest:
 			tc := turn.tool(index, ch.ToolCallID)
 			tc.State = ToolStateApprovalRequested
 			tc.ApprovalID = ch.ApprovalID
-		case ch.Type == ChunkToolOutputDenied:
+		case ChunkToolOutputDenied:
 			tc := turn.tool(index, ch.ToolCallID)
 			tc.State = ToolStateOutputDenied
-		case ch.Type == ChunkMessageMetadata:
+		case ChunkMessageMetadata:
 			if len(ch.MessageMetadata) > 0 {
 				turn.MessageMetadata = append(json.RawMessage(nil), ch.MessageMetadata...)
 			}
-		case ch.Type == ChunkError:
+		case ChunkError:
 			turn.Errors = append(turn.Errors, ch.ErrorText)
-		case ch.Type == ChunkAbort:
+		case ChunkAbort:
 			turn.Aborted = true
 			turn.AbortReason = ch.Reason
 			turn.Complete = true
-		case ch.Type == ChunkFinish:
+		case ChunkFinish:
 			turn.FinishReason = ch.FinishReason
 			if len(ch.MessageMetadata) > 0 {
 				turn.MessageMetadata = append(json.RawMessage(nil), ch.MessageMetadata...)
 			}
 			turn.Complete = true
-		case strings.HasPrefix(ch.Type, "data-"),
-			ch.Type == "start-step", ch.Type == "finish-step",
-			ch.Type == "reasoning-start", ch.Type == "reasoning-end",
-			ch.Type == "source-url", ch.Type == "source-document", ch.Type == "file",
-			ch.Type == "done":
-			// Known, not needed.
 		default:
-			turn.addUnknownSample(payload, cfg.MaxUnknownSamples)
+			// data-*, known-but-unneeded and unknown types: counted above.
 		}
 	}
 	turn.Bytes = limited.n
@@ -308,7 +334,7 @@ func ParseChatStream(r io.Reader, cfg StreamParserConfig) (*ChatTurn, error) {
 		return turn, fmt.Errorf("phoenix: reading chat stream: %w", err)
 	}
 	if turn.Truncated {
-		return turn, nil
+		return turn, fmt.Errorf("%w (chat stream over %d bytes)", ErrResponseTooLarge, cfg.MaxBytes)
 	}
 	if !turn.Complete {
 		return turn, ErrStreamIncomplete
@@ -325,15 +351,36 @@ func (t *ChatTurn) tool(index map[string]int, id string) *StreamToolCall {
 	return &t.ToolCalls[len(t.ToolCalls)-1]
 }
 
-func (t *ChatTurn) addUnknownSample(payload []byte, max int) {
-	if len(t.UnknownChunkSamples) >= max {
-		return
+// knownChunk reports whether typ is a chunk type the parser recognizes.
+func knownChunk(typ string) bool {
+	switch typ {
+	case ChunkStart, ChunkFinish, ChunkAbort, ChunkError,
+		ChunkTextStart, ChunkTextDelta, ChunkTextEnd, ChunkReasoningDelta,
+		ChunkToolInputStart, ChunkToolInputDelta, ChunkToolInputAvailable, ChunkToolInputError,
+		ChunkToolOutputAvailable, ChunkToolOutputError, ChunkToolApprovalRequest, ChunkToolOutputDenied,
+		ChunkMessageMetadata:
+		return true
 	}
-	s := string(payload)
-	if len(s) > 512 {
-		s = s[:512] + "..."
+	return knownIgnoredChunks[typ]
+}
+
+// addUnknownType counts typ in the bounded UnknownChunkTypes sample.
+func (t *ChatTurn) addUnknownType(typ string, max int) {
+	if typ == "" {
+		typ = "<untyped>"
 	}
-	t.UnknownChunkSamples = append(t.UnknownChunkSamples, s)
+	if len(typ) > maxChunkTypeBytes {
+		typ = strings.ToValidUTF8(typ[:maxChunkTypeBytes], "") + "..."
+	}
+	if _, ok := t.UnknownChunkTypes[typ]; !ok {
+		if len(t.UnknownChunkTypes) >= max {
+			return
+		}
+		if t.UnknownChunkTypes == nil {
+			t.UnknownChunkTypes = map[string]int{}
+		}
+	}
+	t.UnknownChunkTypes[typ]++
 }
 
 // ChunkTypes returns the chunk type names seen, sorted.

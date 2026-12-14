@@ -969,28 +969,12 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 
 		switch mode {
 		case "embedded":
+			obs := observabilityStorage(config)
 			logger.Info("Observability enabled with embedded storage",
-				zap.String("storage_type", config.Observability.StorageType),
-				zap.String("sqlite_path", config.Observability.SQLitePath))
+				zap.String("storage_type", obs.StorageType),
+				zap.String("sqlite_path", obs.SQLitePath))
 
-			storageType := config.Observability.StorageType
-			if storageType == "" {
-				storageType = "memory"
-			}
-
-			flushInterval := 5 * time.Second // Shorter flush for workflows
-			if config.Observability.FlushInterval != "" {
-				if duration, err := time.ParseDuration(config.Observability.FlushInterval); err == nil {
-					flushInterval = duration
-				}
-			}
-
-			embeddedTracer, err := observability.NewEmbeddedTracer(&observability.EmbeddedConfig{
-				StorageType:   storageType,
-				SQLitePath:    config.Observability.SQLitePath,
-				FlushInterval: flushInterval,
-				Logger:        logger,
-			})
+			embeddedTracer, err := observability.NewEmbeddedTracer(embeddedStorageConfig(obs, workflowEmbeddedFlushInterval, logger))
 			if err != nil {
 				logger.Warn("Failed to create embedded tracer, using no-op tracer", zap.Error(err))
 				tracer = observability.NewNoOpTracer()
@@ -1019,20 +1003,7 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 		case "otel":
 			logger.Info("Observability enabled with OTLP export",
 				zap.String("endpoint", config.Observability.OTLPEndpoint))
-			otelTracer, err := observability.NewOTelTracer(observability.OTelConfig{
-				Endpoint:       config.Observability.OTLPEndpoint,
-				Headers:        config.Observability.OTLPHeaders,
-				Insecure:       config.Observability.OTLPInsecure,
-				ServiceName:    otlpServiceName("looms-workflow"),
-				ServiceVersion: rootCmd.Version,
-				Privacy: observability.PrivacyConfig{
-					RedactCredentials: true,
-					RedactPII:         true,
-				},
-				SpanFilter: observability.SpanFilterConfig{
-					IncludePrefixes: config.Observability.OTLPIncludeSpans,
-				},
-			})
+			otelTracer, err := newOTLPTracer(observabilityStorage(config), "looms-workflow", rootCmd.Version, workflowEmbeddedFlushInterval, logger)
 			if err != nil {
 				logger.Warn("Failed to create OTLP tracer, using no-op tracer", zap.Error(err))
 				tracer = observability.NewNoOpTracer()
@@ -1070,11 +1041,19 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 // workflowRegistryConfig is rc with the server-level settings of cfg that
 // `looms serve` also gives its registry: MaxTokens, the server's
 // llm.max_tokens, which an agent with no max_tokens of its own sends and
-// reserves (agent.WithServerMaxTokens). startOrchestrator calls it, so a
-// workflow agent's step check reserves what its client sends.
-func workflowRegistryConfig(rc agent.RegistryConfig, cfg *Config) agent.RegistryConfig {
+// reserves (agent.WithServerMaxTokens), and LLMProviderBuilder, so an agent
+// that names its own provider is built with the same credentials and
+// endpoints as in `looms serve` (looms.yaml, keyring, then environment)
+// instead of the registry's environment-only fallback. startOrchestrator
+// calls it, so a workflow agent's step check reserves what its client sends.
+func workflowRegistryConfig(rc agent.RegistryConfig, cfg *Config, logger *zap.Logger) agent.RegistryConfig {
 	if cfg != nil {
 		rc.MaxTokens = cfg.LLM.MaxTokens
+		if rc.LLMProviderBuilder == nil {
+			rc.LLMProviderBuilder = func(c *loomv1.LLMConfig) (agent.LLMProvider, error) {
+				return createLLMProviderFromProtoConfig(c, runtimeAgentLLMConfig(cfg), logger)
+			}
+		}
 	}
 	return rc
 }
@@ -1128,7 +1107,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		Logger:       logger,
 		Tracer:       tracer,
 		SessionStore: sessionStore,
-	}, config))
+	}, config, logger))
 	if err != nil {
 		return fmt.Errorf("failed to create agent registry: %w", err)
 	}

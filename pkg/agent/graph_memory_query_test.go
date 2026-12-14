@@ -287,7 +287,7 @@ func TestTruncatePreviewRedactsAcrossBoundary(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := truncatePreview(tc.input)
+			got := truncatePreview(nil, "recall.query", tc.input)
 			assert.LessOrEqual(t, len([]rune(got)), maxPreviewLen+1)
 			assert.NotContains(t, got, tc.forbidden)
 		})

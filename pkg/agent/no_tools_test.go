@@ -16,7 +16,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/skills"
+	"github.com/teradata-labs/loom/pkg/task"
 )
 
 type noToolsDiscoveryRegistry struct {
@@ -179,4 +182,53 @@ func TestRegistry_PerAgentNoToolsKeepsGraphMemory(t *testing.T) {
 	require.NoError(t, err)
 	assert.Positive(t, normal.ToolCount())
 	assert.Contains(t, normal.ListTools(), "graph_memory")
+}
+
+func TestWithoutToolsOmitsToolPromptSupplements(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "skills")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	for name, body := range manualModeFixtures {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600))
+	}
+	orch := skills.NewOrchestrator(skills.NewLibrary(skills.WithSearchPaths(dir)))
+	mgr := task.NewManager(nil, nil, observability.NewNoOpTracer(), nil)
+
+	cfg := DefaultConfig()
+	cfg.SkillsConfig = &skills.SkillsConfig{Enabled: true}
+	build := func(extra ...Option) *Agent {
+		opts := append([]Option{
+			WithConfig(cfg),
+			WithSkillOrchestrator(orch),
+			WithTaskBoard(mgr, nil, &loomv1.TaskBoardConfig{Enabled: true}),
+		}, extra...)
+		return NewAgent(&mockBackend{}, &mockToolCallingLLM{}, opts...)
+	}
+
+	enabled := build()
+	assert.Contains(t, enabled.taskBoardPromptSupplement(), "task_board")
+	assert.Contains(t, enabled.skillMenuPromptSupplement(), "manage_skills")
+
+	disabled := build(WithoutTools())
+	assert.Empty(t, disabled.taskBoardPromptSupplement())
+	assert.Empty(t, disabled.skillMenuPromptSupplement())
+}
+
+func TestAgent_ToolsDisabledAccessor(t *testing.T) {
+	var nilAgent *Agent
+	assert.False(t, nilAgent.ToolsDisabled(), "nil agent must report ToolsDisabled=false")
+
+	ordinary := NewAgent(nil, nil)
+	assert.False(t, ordinary.ToolsDisabled(), "ordinary agent must report ToolsDisabled=false")
+
+	emptyToolList := NewAgent(nil, nil,
+		WithoutBuiltinTool("query_tool_result"),
+		WithoutBuiltinTool("recall"),
+		WithoutBuiltinTool("load_pattern"),
+	)
+	require.Zero(t, emptyToolList.ToolCount(), "ordinary agent with built-in tools suppressed has zero registered tools")
+	assert.False(t, emptyToolList.ToolsDisabled(), "empty tool list on an ordinary agent must not be misclassified as WithoutTools()")
+
+	disabled := NewAgent(nil, nil, WithoutTools())
+	assert.True(t, disabled.ToolsDisabled(), "agent constructed with WithoutTools() must report ToolsDisabled=true")
+	assert.Zero(t, disabled.ToolCount())
 }

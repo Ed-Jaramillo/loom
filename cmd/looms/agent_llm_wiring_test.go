@@ -46,9 +46,11 @@ func TestServe_HotReloadResolvesTheAgentsOwnLLMs(t *testing.T) {
 		"the reload callback must resolve the agent's own llm and role LLMs")
 	require.Regexp(t, `reloadLLMs\.instrumented\(tracer\)`, cb)
 	require.Regexp(t, `agentOpts = append\(agentOpts, roleOpts\.\.\.\)`, cb, "role LLMs must be installed on the reloaded agent")
-	require.Regexp(t, `agent\.NewAgent\(backend, reloadLLM, `, cb,
+	// newServedAgent wraps agent.NewAgent with the served-agent options
+	// (tools.disabled, suppressed builtins); the provider argument is the LLM.
+	require.Regexp(t, `newServedAgent\(agentConfig, backend, reloadLLM, `, cb,
 		"the reloaded agent must run on the resolved LLM")
-	require.NotRegexp(t, `agent\.NewAgent\(backend, llmProvider, `, cb,
+	require.NotRegexp(t, `(agent\.NewAgent\(backend|newServedAgent\(agentConfig, backend), llmProvider, `, cb,
 		"building a reloaded agent on the server default drops its own llm block")
 	require.NotRegexp(t, `\n\t+llmProvider = llm\.NewInstrumentedProvider\(llmProvider`, cb,
 		"re-wrapping the captured default adds a tracing layer on every reload")
@@ -63,7 +65,7 @@ func TestServe_ColdStartResolvesTheAgentsOwnLLMs(t *testing.T) {
 	require.Regexp(t, `agentLLMProvider, staticClassifierLLM, roleOpts := agentLLMs\.instrumented\(tracer\)`, text)
 	require.Regexp(t, `ag := newServedAgent\(cfg, backend, agentLLMProvider, agentOpts\.\.\.\)`, text,
 		"the cold-start agent must run on its resolved LLM, not the server default")
-	require.NotRegexp(t, `ag := newServedAgent\(cfg, backend, llmProvider, `, text)
+	require.NotRegexp(t, `ag := (agent\.NewAgent\(backend|newServedAgent\(cfg, backend), llmProvider, `, text)
 }
 
 // The registry builds runtime-created agents with serve's builder, so server

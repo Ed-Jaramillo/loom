@@ -229,10 +229,12 @@ type Answer struct {
 	// Phoenix recorded them. Their cost is PXI's spend for this call.
 	AssistantTraceIDs []string `json:"assistant_trace_ids,omitempty"`
 
-	// StreamChunkTypes lists every chunk type the stream carried. Unknown
-	// types are kept in UnknownChunkSamples so protocol drift is visible.
-	StreamChunkTypes    []string `json:"stream_chunk_types"`
-	UnknownChunkSamples []string `json:"unknown_chunk_samples,omitempty"`
+	// StreamChunkTypes lists every chunk type the stream carried, unknown
+	// type names included. UnknownChunkTypes counts the chunks of types this
+	// version does not know, by name (bounded; chunk content is never kept),
+	// so protocol drift is visible.
+	StreamChunkTypes  []string       `json:"stream_chunk_types"`
+	UnknownChunkTypes map[string]int `json:"unknown_chunk_types,omitempty"`
 	// Warnings lists non-fatal problems: incomplete streams, transcript read
 	// failures, interruptions, PXI error chunks.
 	Warnings []string `json:"warnings,omitempty"`
@@ -604,7 +606,13 @@ func (t *Tool) finish(ctx context.Context, sessionID string, turns []*phoenix.Ch
 		for _, k := range turn.ChunkTypes() {
 			chunkTypes[k] = struct{}{}
 		}
-		answer.UnknownChunkSamples = append(answer.UnknownChunkSamples, turn.UnknownChunkSamples...)
+		for name, n := range turn.UnknownChunkTypes {
+			chunkTypes[name] = struct{}{}
+			if answer.UnknownChunkTypes == nil {
+				answer.UnknownChunkTypes = map[string]int{}
+			}
+			answer.UnknownChunkTypes[name] += n
+		}
 		for _, e := range turn.Errors {
 			answer.Warnings = append(answer.Warnings, "assistant error: "+e)
 		}

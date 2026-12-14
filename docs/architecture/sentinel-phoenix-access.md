@@ -257,7 +257,7 @@ The tool's result. Text plus provenance: project node ID, session ID, model, too
 ## Constraints and Limitations
 
 - **Phoenix version**: written against 20.22.0's OpenAPI document. Older deployments may lack span filters or the agent-session routes; a contract test against `/openapi.json` is planned.
-- **Agent-session stability**: the request types reference Vercel AI and pydantic-ai types that Phoenix pins locally. A Phoenix upgrade can change them; `unknown_chunk_samples` is the early signal.
+- **Agent-session stability**: the request types reference Vercel AI and pydantic-ai types that Phoenix pins locally. A Phoenix upgrade can change them; `unknown_chunk_types` is the early signal.
 - **No scoped keys**: the configured key can reach Phoenix's DELETE endpoints; only the client's method set prevents it.
 - **Feedback loop**: the client's own `phoenix.rest.*` spans are tagged `loom.meta_agent=sentinel` but the OTLP exporter has no exclude filter yet, so they can land in the Phoenix project they describe.
 - **Loom-only facts**: PXI cannot see tool-call completeness or the provenance of `max_tokens`; they must be passed in the question until Milestone 1 puts them on spans.
@@ -283,7 +283,7 @@ The tool is safe for concurrent calls: the only shared state is the project-ID c
 ## Security Considerations
 
 - **Credential handling**: the key is read from the environment variable named in config at tool construction, held in the client, and never serialized.
-- **Trust boundary**: everything in `Answer.answer`, `tool_calls[].input` and `unknown_chunk_samples` originates from Phoenix or a model and is untrusted. The probe agent's prompt says so; the result's `note` says so.
+- **Trust boundary**: everything in `Answer.answer` and `tool_calls[].input` originates from Phoenix or a model and is untrusted. The probe agent's prompt says so; the result's `note` says so.
 - **Write prevention**: `editPermission: manual` plus deny-by-default approvals; web access, subagents and GraphQL mutations are sent disabled on every turn.
 - **Budget**: `Timeout` and `MaxApprovalRounds` bound one call's PXI spend; `record_local_traces` makes that spend readable back from Phoenix via `assistant_trace_ids`.
 

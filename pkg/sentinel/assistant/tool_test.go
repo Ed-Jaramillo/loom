@@ -398,7 +398,7 @@ func TestExecute_FullFlowWithApprovals(t *testing.T) {
 	assert.Equal(t, []string{strings.Repeat("a", 32)}, ans.AssistantTraceIDs)
 	assert.Contains(t, ans.StreamChunkTypes, "tool-approval-request")
 	assert.Contains(t, ans.StreamChunkTypes, "brand-new-chunk")
-	require.Len(t, ans.UnknownChunkSamples, 1)
+	assert.Equal(t, map[string]int{"brand-new-chunk": 1}, ans.UnknownChunkTypes)
 	assert.Equal(t, true, res.Metadata["untrusted"])
 
 	byID := map[string]ToolCallSummary{}

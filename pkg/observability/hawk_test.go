@@ -309,3 +309,34 @@ func TestTraceBuffer(t *testing.T) {
 		}
 	})
 }
+
+// TestHawkTracerSpansCarryPrivacy checks that HawkTracer hands its privacy
+// settings to the spans it makes, so record-time previews follow them.
+func TestHawkTracerSpansCarryPrivacy(t *testing.T) {
+	tracer, err := NewHawkTracer(HawkConfig{
+		Endpoint: "http://localhost:9090",
+		Privacy:  PrivacyConfig{RedactCredentials: true},
+	})
+	if err != nil {
+		t.Fatalf("NewHawkTracer: %v", err)
+	}
+	defer func() { _ = tracer.Close() }()
+	_, span := tracer.StartSpan(context.Background(), "llm.completion")
+	got := span.RedactPreview("message.preview", "at 1733500000 password=hunter2xyz")
+	if want := "at 1733500000 password=[REDACTED]"; got != want {
+		t.Errorf("RedactPreview = %q, want %q", got, want)
+	}
+
+	// A zero-value Privacy, as the shipped binaries build Hawk (issue 716),
+	// keeps both rules for previews instead of exporting them unredacted.
+	unset, err := NewHawkTracer(HawkConfig{Endpoint: "http://localhost:9090"})
+	if err != nil {
+		t.Fatalf("NewHawkTracer: %v", err)
+	}
+	defer func() { _ = unset.Close() }()
+	_, span = unset.StartSpan(context.Background(), "llm.completion")
+	got = span.RedactPreview("message.preview", "at 1733500000 password=hunter2xyz")
+	if want := "at [PHONE_REDACTED] password=[REDACTED]"; got != want {
+		t.Errorf("zero-value Privacy: RedactPreview = %q, want %q", got, want)
+	}
+}

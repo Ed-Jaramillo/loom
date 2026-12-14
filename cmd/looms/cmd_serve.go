@@ -282,6 +282,13 @@ func registerYAMLBuiltinTools(
 		if tool != nil {
 			ag.RegisterTool(tool)
 			logger.Info(indent+"  Tool registered", zap.String("name", toolName))
+			if readiness, ok := shuttle.ReadinessOf(context.Background(), tool); ok && readiness.State != shuttle.ReadinessReady {
+				logger.Warn(indent+"  Tool registered but not fully usable",
+					zap.String("name", toolName),
+					zap.String("agent", cfg.Name),
+					zap.String("readiness", string(readiness.State)),
+					zap.String("remediation", readiness.Remediation))
+			}
 		} else {
 			logger.Warn(indent+"  Unknown builtin tool", zap.String("name", toolName))
 		}
@@ -1751,33 +1758,13 @@ func runServe(cmd *cobra.Command, args []string) {
 
 		switch mode {
 		case "embedded":
-			storageType := config.Observability.StorageType
-			if storageType == "" {
-				storageType = "memory"
-			}
-
-			flushInterval := 30 * time.Second
-			if config.Observability.FlushInterval != "" {
-				if duration, err := time.ParseDuration(config.Observability.FlushInterval); err == nil {
-					flushInterval = duration
-				}
-			}
-
 			// Eval runs live in the main database (observability.sqlite_path is
 			// folded into it); only an encrypted install keeps the separate file.
-			obsSQLitePath := config.Observability.SQLitePath
-			if storageType == "sqlite" {
-				obsSQLitePath = config.storePath(obsSQLitePath)
-			}
+			obs := observabilityStorage(config)
 			logger.Info("Observability enabled with embedded storage",
-				zap.String("storage_type", storageType),
-				zap.String("sqlite_path", obsSQLitePath))
-			embeddedTracer, err := observability.NewEmbeddedTracer(&observability.EmbeddedConfig{
-				StorageType:   storageType,
-				SQLitePath:    obsSQLitePath,
-				FlushInterval: flushInterval,
-				Logger:        logger,
-			})
+				zap.String("storage_type", obs.StorageType),
+				zap.String("sqlite_path", obs.SQLitePath))
+			embeddedTracer, err := observability.NewEmbeddedTracer(embeddedStorageConfig(obs, serveEmbeddedFlushInterval, logger))
 			if err != nil {
 				logger.Warn("Failed to create embedded tracer, using no-op tracer", zap.Error(err))
 				tracer = observability.NewNoOpTracer()
@@ -1804,20 +1791,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		case "otel":
 			logger.Info("Observability enabled with OTLP export",
 				zap.String("endpoint", config.Observability.OTLPEndpoint))
-			otelTracer, err := observability.NewOTelTracer(observability.OTelConfig{
-				Endpoint:       config.Observability.OTLPEndpoint,
-				Headers:        config.Observability.OTLPHeaders,
-				Insecure:       config.Observability.OTLPInsecure,
-				ServiceName:    otlpServiceName("looms"),
-				ServiceVersion: rootCmd.Version,
-				Privacy: observability.PrivacyConfig{
-					RedactCredentials: true,
-					RedactPII:         true,
-				},
-				SpanFilter: observability.SpanFilterConfig{
-					IncludePrefixes: config.Observability.OTLPIncludeSpans,
-				},
-			})
+			otelTracer, err := newOTLPTracer(observabilityStorage(config), "looms", rootCmd.Version, serveEmbeddedFlushInterval, logger)
 			if err != nil {
 				logger.Warn("Failed to create OTLP tracer, using no-op tracer", zap.Error(err))
 				tracer = observability.NewNoOpTracer()
@@ -2577,6 +2551,14 @@ func runServe(cmd *cobra.Command, args []string) {
 					agentOpts = append(agentOpts, agent.WithSystemPrompt(cfg.SystemPrompt))
 				}
 
+				// behavior.output_policy fields the agent loop cannot honor
+				// skip the agent rather than be dropped quietly.
+				if err := agent.ValidateBehaviorOutputPolicy(cfg.Behavior); err != nil {
+					logger.Error("  Invalid behavior config; skipping agent",
+						zap.String("agent", cfg.Name),
+						zap.Error(err))
+					continue
+				}
 				agentCfg := serveAgentConfig(cfg, config.Observability.Enabled)
 
 				// Set PatternsDir from metadata or the server-level default.
@@ -3839,6 +3821,9 @@ func runServe(cmd *cobra.Command, args []string) {
 				return fmt.Errorf("agent %s: %w", name, err)
 			}
 
+			if err := agent.ValidateBehaviorOutputPolicy(agentConfig.Behavior); err != nil {
+				return fmt.Errorf("invalid behavior config for agent %s: %w", agentConfig.Name, err)
+			}
 			cfg := serveAgentConfig(agentConfig, config.Observability.Enabled)
 
 			// Set PatternsDir from metadata or the server-level default.
@@ -3982,7 +3967,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			}
 
 			// Create new agent
-			newAgent := agent.NewAgent(backend, reloadLLM, agentOpts...)
+			newAgent := newServedAgent(agentConfig, backend, reloadLLM, agentOpts...)
 
 			// Wire pattern effectiveness tracker for metrics collection
 			if patternTracker != nil {

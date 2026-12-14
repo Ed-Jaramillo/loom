@@ -63,12 +63,13 @@ func newPhoenixClient(cfg *Config, tracer observability.Tracer) (*phoenix.Client
 		timeout = d
 	}
 	return phoenix.New(phoenix.Config{
-		BaseURL:          p.BaseURL,
-		APIKey:           key,
-		RequestTimeout:   timeout,
-		MaxPages:         p.MaxPages,
-		MaxResponseBytes: p.MaxResponseBytes,
-		Tracer:           tracer,
+		BaseURL:           p.BaseURL,
+		AllowInsecureHTTP: p.AllowInsecureHTTP,
+		APIKey:            key,
+		RequestTimeout:    timeout,
+		MaxPages:          p.MaxPages,
+		MaxResponseBytes:  p.MaxResponseBytes,
+		Tracer:            tracer,
 	})
 }
 

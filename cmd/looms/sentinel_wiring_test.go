@@ -44,7 +44,7 @@ func (stubSentinelLLM) Chat(context.Context, []types.Message, []shuttle.Tool) (*
 func enabledSentinelConfig() *Config {
 	cfg := &Config{}
 	cfg.Server.Port = 60051
-	cfg.Sentinel.Phoenix.BaseURL = "http://phoenix.test:6006"
+	cfg.Sentinel.Phoenix.BaseURL = "https://phoenix.test:6006"
 	cfg.Sentinel.Phoenix.Project = "default"
 	cfg.Sentinel.Phoenix.APIKeyEnv = "LOOM_TEST_PHOENIX_KEY"
 	cfg.Sentinel.Phoenix.RequestTimeout = "15s"

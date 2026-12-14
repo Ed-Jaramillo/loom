@@ -171,6 +171,34 @@ const (
 	// a span that declares this; it never infers it from the numbers.
 	AttrLLMTokensInputIncludesCache = "llm.tokens.input_includes_cache" // #nosec G101 -- attribute key name, not a credential
 
+	// AttrLLMCostUnpriced and AttrLLMCostEstimated are the span attributes a
+	// client sets, through InstrumentedProvider, when it could not price a call
+	// (llm.cost_unpriced) and when it priced it at an estimated rate instead
+	// (llm.cost_estimated, set together with llm.cost_unpriced). With
+	// llm.cost_unpriced and no estimate, llm.cost.usd is 0 and means "unknown",
+	// not "free". They have the values of pkg/llm's MetadataCostUnpriced and
+	// MetadataCostEstimated, which this package cannot import (pkg/llm imports
+	// it); a test in pkg/llm keeps the two definitions equal.
+	AttrLLMCostUnpriced  = "llm.cost_unpriced"
+	AttrLLMCostEstimated = "llm.cost_estimated"
+
+	// AttrLLMUsageEstimateTotal is the span attribute under which
+	// InstrumentedProvider records a total token figure the client estimated
+	// instead of the provider reporting it (llm.SpanUsageEstimatePrefix +
+	// "total"; pkg/llm keeps the two equal by test). It is not a token count:
+	// exporters map it to none.
+	AttrLLMUsageEstimateTotal = "llm.usage_estimate.total"
+
+	// AttrLLMUsageStoredTotal is the total the embedded store records for an
+	// LLM span: the total in types.Usage, as the span carried it as
+	// llm.tokens.total before usage provenance. It differs from
+	// llm.tokens.total only when the provider's reported total differs from
+	// types.Usage (a stream fallback or a value an event did not update), so
+	// the store and its aggregates keep their figures while the span carries
+	// the reported one. It contains no "token" segment, so credential
+	// redaction keeps it as a plain number.
+	AttrLLMUsageStoredTotal = "llm.usage_stored_total"
+
 	// Streaming attributes
 	AttrLLMStreaming  = "llm.streaming"
 	AttrLLMTTFT       = "llm.ttft_ms"

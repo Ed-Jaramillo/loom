@@ -197,6 +197,39 @@ Human-readable description of the agent.
 
 Arbitrary key-value pairs. Merged into the proto `metadata` map as strings (complex values are JSON-encoded).
 
+#### Workflow worker resolution
+
+**Status**: ✅ Implemented
+
+Registry-listed workers and auto-spawned workers use the same lookup order for a
+`workflow:role` address:
+
+1. The exact workflow-prefixed address.
+2. The exact configured base agent name, when supplied by workflow YAML spawning;
+   otherwise, the role after `:`.
+3. A live, registered non-coordinator whose `metadata.workflow` equals the requested
+   workflow and whose name contains the role as a hyphen-delimited segment. A
+   workflow-prefixed candidate must match both the workflow and the exact role;
+   `review:worker-helper` cannot stand in for `review:worker`.
+
+| Address | Loaded names | Resolution |
+|---|---|---|
+| `review:worker` | `review:worker`, `worker` | `review:worker` (exact address wins) |
+| `review:worker` | `worker` | `worker` (base-name fallback) |
+| `review:worker` | `domain-worker-agent`, with `metadata.workflow: review` | `domain-worker-agent` (metadata fallback) |
+
+Metadata fallback requires exactly one matching live agent. For example, `homeworker`
+and `workerish` do not match role `worker`; two matching names such as `alpha-worker`
+and `beta-worker` are ambiguous and produce `FailedPrecondition`, not an arbitrary
+selection. No live match produces `NotFound`. Coordinator-driven startup logs and
+skips unresolved workers; auto-spawning returns the resolution error. An empty
+workflow or role is not a valid auto-spawn address.
+
+Lookup does not instantiate missing agents or change which registry entries are
+admitted to a workflow. A running worker keeps the agent instance selected at
+spawn time for subsequent messages; later registrations affect future spawns, not
+the running worker's conversation.
+
 ---
 
 ### LLM Configuration
@@ -483,7 +516,7 @@ agents. Tools are named `<server>:<tool>` inside Loom, for example `vantage:exec
 
 | Category | Behavior |
 |---|---|
-| **Configurable** (list in `spec.tools`) | `http_request`, `web_search`, `file_read`, `file_write`, `analyze_image`, `parse_document`, `grpc_call`, `shell_execute`, `contact_human`, `agent_management`, `tool_search`, `run_lua` (also needs the server's `tools.lua.enabled` and an admission chain or permission checker), `manage_lua_scripts` (also needs `run_lua` and `tools.lua.scripts.save_enabled`); see [lua-script-api.md](lua-script-api.md). A custom tool with `implementation: lua://<name>` registers the published saved script `<name>` as `lua_<name>`., `ask_phoenix_assistant` (needs `sentinel.phoenix.assistant.enabled`; see [Phoenix Assistant Guide](../guides/phoenix-assistant.md)) |
+| **Configurable** (list in `spec.tools`) | `http_request`, `web_search`, `file_read`, `file_write`, `analyze_image`, `parse_document`, `grpc_call`, `shell_execute`, `contact_human`, `agent_management`, `tool_search`, `run_lua` (also needs the server's `tools.lua.enabled` and an admission chain or permission checker), `manage_lua_scripts` (also needs `run_lua` and `tools.lua.scripts.save_enabled`); see [lua-script-api.md](lua-script-api.md). A custom tool with `implementation: lua://<name>` registers the published saved script `<name>` as `lua_<name>`. `ask_phoenix_assistant` (needs `sentinel.phoenix.assistant.enabled`; see [Phoenix Assistant Guide](../guides/phoenix-assistant.md)) |
 | **Registered at construction** (not listed in `spec.tools`; present from the first turn when their subsystem is wired) | `load_pattern` (always), `manage_skills` (skill orchestrator wired), `graph_memory` (graph memory store configured and enabled), `task_board` (task manager wired and `task_board.enabled`) |
 | **Progressively disclosed** (registered dynamically after triggering conditions) | `get_error_details` (after first error), `conversation_memory` (after first L2 swap), `session_memory` (after 3+ sessions), `query_tool_result` (after first large result or first tool result returned by reference) |
 | **Workflow-injected** (auto-added for workflow agents) | `send_message`, `publish`, `shared_memory_read`, `shared_memory_write`, `top_n_query`, `group_by_query` |
@@ -525,6 +558,25 @@ spec:
 The legacy `agent:` form uses `agent.tools.disabled: true` with the same
 behavior. This is a different setting from the server-wide `tools.none`, which
 applies to all agents and keeps the tools each agent's YAML declares.
+
+**Workflow limitation**: workflows that require tool-based participant
+communication (`send_message`, `publish`) cannot use a `tools.disabled: true`
+agent as a coordinator or worker. Because `tools.disabled` suppresses all tool
+registration (including workflow-injected communication tools), workflow startup
+(`Weave`, `StreamWeave`, and workflow sub-agent auto-spawn) rejects the
+incompatible participant and returns an error before starting workflow workers
+or acknowledging queued messages.
+
+`SpawnSubAgent` also rejects a disabled agent when `AutoSubscribe` requests
+tool-based broadcast participation. A one-shot sub-agent without subscriptions
+can still return its answer directly to its caller without tools.
+
+Replacing an agent with tools disabled stops workflow contexts running on that
+outgoing instance. It does not stop another agent with the same workflow role
+name. Enabled replacements leave existing workers on their spawned instances,
+including their communication instructions; subsequent starts use the replacement.
+The queue monitor logs an auto-spawn rejection once per disabled instance and
+leaves its messages queued. An enabled replacement allows auto-spawn to retry.
 
 #### manage_skills
 
@@ -910,6 +962,64 @@ Under `spec.config` (k8s-style) or `agent.behavior` (legacy).
 | `output_token_cb_threshold` | `int` | `8` | Consecutive truncated-tool-call turns before circuit breaker fires. `0` = default (8). `-1` = disabled. |
 | `patterns` | object | optional | See [Pattern Configuration](#pattern-configuration) |
 | `skills` | object | optional | See [Skills Configuration](#skills-configuration) |
+| `output_policy` | object | optional | See [Output Verification](#output-verification) |
+
+---
+
+### Output Verification
+
+Under `spec.config.output_policy` (k8s-style) or `agent.behavior.output_policy` (legacy).
+
+**Available since**: v1.4.0 (unreleased)
+
+When set, the final assistant output of every conversation is verified before it is returned. Verifiers run in cost order: `output_schema` first (JSON Schema, deterministic, no LLM call), then `acceptance_criteria` (one no-tools LLM call using the agent's own provider, strict `PASS` / `FAIL: <reason>` first-line verdict). On failure, feedback explaining what failed is injected as a user message and the conversation loop continues; retries are capped at `min(retry_policy.max_retries, 10)`.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `output_schema` | `string` | `""` | JSON Schema for the final output. JSON embedded in prose is extracted before validation. Empty skips structural validation. |
+| `acceptance_criteria` | `string` | `""` | Criteria evaluated by one LLM call. Supports the `{{output}}` placeholder to inline the output into the criteria text. Empty skips semantic validation. |
+| `validator_agent_id` | `string` | — | **Not supported in the agent loop** — rejected at config load. Use a workflow-stage `output_policy`. |
+| `judge_config_id` | `string` | — | **Not supported in the agent loop** — rejected at config load. Use a workflow-stage `output_policy`. |
+| `retry_policy.max_retries` | `int` | `0` | Feedback-and-retry attempts after a failed verification. Capped at 10. `0` = verify once, no retries. |
+| `retry_policy.include_valid_values` | `*bool` | `true` | Include the schema / criteria text in the retry feedback. |
+| `retry_policy.session_mode` | `string` | `continue` | Only `continue` is valid in the agent loop (the live conversation is the session). `fresh` and `escalate` are rejected at config load. |
+| `retry_policy.feedback_template` | `string` | `""` | Custom retry feedback. Variables: `{{error}}`, `{{previous_output}}`, `{{attempt}}`, `{{max_retries}}`. |
+| `retry_policy.cooldown_ms` | `int` | `0` | Context-aware wait between retries. |
+
+**Behavior**:
+- **Graceful degradation**: exhausted retries return the last output unchanged with failure metadata — verification never turns a completed conversation into an error.
+- **Fail-open judge**: a malformed verdict (neither `PASS` nor `FAIL:` on the first line) returns the response with `output_verification: "judge_inconclusive"` and burns no retry. Judge call errors behave the same.
+- **Never rewritten**: the response content is validated, not modified. Prose-plus-JSON responses are legal; machine consumers extract downstream.
+- **Never streamed**: the acceptance-criteria evaluation runs with the progress callback stripped, so verdicts are not visible as partial content. A `self_correction` progress event marks each retry injection.
+- **Budget interaction**: verification retries consume conversation turns (`max_turns` bounds total work). The forced-synthesis answer produced on budget exhaustion is not verified — metadata reads `output_verification: "skipped_budget_exhausted"`.
+- **Cost**: each `acceptance_criteria` check is a paid LLM call; each retry re-runs the conversation turn.
+- **Layering with workflows**: this policy applies to *every* conversation the agent runs, including pipeline stage executions and stage retries. Combining it with stage-level `output_schema`/`validation_prompt`/`retry_policy` multiplies retries and judge cost — set one layer, not both.
+
+**Response metadata**:
+
+| Key | Values |
+|---|---|
+| `output_verification` | `passed` \| `failed` \| `judge_inconclusive` \| `skipped_budget_exhausted` |
+| `output_verification_attempts` | `int` |
+| `output_verification_error` | last failure string (only when `failed`) |
+
+**Example**:
+
+```yaml
+agent:
+  name: structured-answerer
+  behavior:
+    max_turns: 25
+    output_policy:
+      output_schema: |
+        {"type": "object", "required": ["answer", "confidence"]}
+      acceptance_criteria: "The answer cites at least one table name from the schema."
+      retry_policy:
+        max_retries: 2
+        cooldown_ms: 500
+```
+
+**See also**: workflow-stage `output_policy` for FRESH-session retries, validator agents, and judge configs.
 
 ---
 
@@ -924,7 +1034,7 @@ Patterns reach the conversation on demand only, through the `load_pattern` tool.
 | `enabled` | `*bool` | `true` | No longer drives behaviour. There is no injection path to enable or disable; `load_pattern` is registered regardless. |
 | `min_confidence` | `*float64` | `0.75` | No longer drives behaviour. Parsed and validated (0.0 - 1.0), never read at runtime. |
 | `max_patterns_per_turn` | `*int` | `1` | No longer drives behaviour. Nothing injects patterns per turn; the model may call `load_pattern` as often as it needs. |
-| `enable_tracking` | `*bool` | `true` | No longer drives behaviour on the agent path. |
+| `enable_tracking` | `*bool` | `true` | Enables pattern-effectiveness recording: every pattern loaded via `load_pattern` during a conversation is attributed the whole-conversation outcome (success, cost, latency, provider/model) at the end of that Chat, feeding the `pattern_effectiveness` store and the `meta.pattern.effectiveness` bus topic. Attribution semantics: each loaded pattern receives the full conversation cost, so summing cost across patterns double-counts; concurrent Chats on the same session attribute best-effort to whichever finishes first. |
 | `use_llm_classifier` | `*bool` | `true` | Installs an LLM intent classifier on the pattern orchestrator, using `classifier_llm` when set. The conversation loop does not invoke it; only callers that drive the pattern orchestrator directly do. |
 
 Pattern content is pulled with references a loaded skill declares. See [manage_skills](#manage_skills) and [load_pattern](#load_pattern).

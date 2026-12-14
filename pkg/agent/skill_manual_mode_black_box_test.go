@@ -289,6 +289,42 @@ func TestManualMode_SlashCommandLoadsManualSkill(t *testing.T) {
 	assert.Equal(t, 1, persisted, "the body was persisted once")
 }
 
+// TestManualMode_SlashArgsReachTheSkillBody asserts the text after the slash
+// command is bound into the skill body the model reads, so the skill uses the
+// values the user gave instead of asking for them again; a bare command adds
+// no invocation block (fix/skill-slash-args).
+func TestManualMode_SlashArgsReachTheSkillBody(t *testing.T) {
+	for _, tt := range []struct {
+		name, message, args string
+	}{
+		{"with args", manualSlashCommand + " summarize demo_user.online_retail", "summarize demo_user.online_retail"},
+		{"bare command", manualSlashCommand, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rig := buildManualModeRig(t, &mockToolCallingLLM{responses: []mockLLMResponse{finalTurn()}}, true)
+			sessionID := "sess-manual-args-" + strings.ReplaceAll(tt.name, " ", "-")
+			_, err := rig.agent.Chat(context.Background(), sessionID, tt.message)
+			require.NoError(t, err)
+
+			sess, ok := rig.agent.GetSession(sessionID)
+			require.True(t, ok)
+			var body string
+			for _, m := range sess.GetMessages() {
+				if m.Role == "skill_body" {
+					body = m.Content
+				}
+			}
+			require.Contains(t, body, manualBodySentinel)
+			if tt.args == "" {
+				assert.NotContains(t, body, "### Invocation Request")
+				return
+			}
+			assert.Contains(t, body, "### Invocation Request")
+			assert.Contains(t, body, tt.args)
+		})
+	}
+}
+
 // TestManualMode_SlashLoadLeavesTheRestoreMarker asserts the rows a slash load
 // writes are the pair restore replay keys on: an assistant manage_skills(load)
 // call and its "Skill loaded: <name>" tool result. Without them a reloaded

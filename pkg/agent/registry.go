@@ -1157,6 +1157,7 @@ func RegistryAgentConfig(config *loomv1.AgentConfig, skillsConfig *skills.Skills
 			}
 			agentConfig.PatternConfig = patternCfg
 		}
+		agentConfig.OutputVerification = outputVerificationFromBehavior(b)
 	}
 	if config.Llm != nil {
 		if config.Llm.MaxContextTokens > 0 {
@@ -1234,6 +1235,11 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 	// build rather than be dropped quietly.
 	if err := decision.ValidateConfig(config.GetDecision()); err != nil {
 		return nil, fmt.Errorf("agent %q: %w", config.GetName(), err)
+	}
+	// Likewise behavior.output_policy: a field the agent loop cannot honor
+	// fails the build instead of the policy being dropped.
+	if err := ValidateBehaviorOutputPolicy(config.GetBehavior()); err != nil {
+		return nil, fmt.Errorf("invalid behavior config for agent %q: %w", config.GetName(), err)
 	}
 
 	// Create LLM provider from config.
@@ -1645,6 +1651,13 @@ func (r *Registry) buildAgent(ctx context.Context, config *loomv1.AgentConfig) (
 					tool = shuttle.NewPromptAwareTool(tool, agent.prompts, key)
 				}
 				agent.RegisterTool(tool)
+				if readiness, ok := shuttle.ReadinessOf(ctx, tool); ok && readiness.State != shuttle.ReadinessReady {
+					r.logger.Warn("Builtin tool registered but not fully usable",
+						zap.String("tool", toolName),
+						zap.String("agent", config.Name),
+						zap.String("readiness", string(readiness.State)),
+						zap.String("remediation", readiness.Remediation))
+				}
 			} else {
 				// Tool not found in builtin, might be a special tool (get_tool_result, etc.)
 				// or tool_search - these are registered separately
@@ -1868,10 +1881,10 @@ func (r *Registry) createLLMProvider(config *loomv1.LLMConfig) (LLMProvider, err
 		if region == "" {
 			region = "us-west-2"
 		}
+		// No AWS_PROFILE: leave Profile empty so the AWS default credential
+		// chain applies (env keys, SSO, IAM role). Forcing "default" fails on
+		// hosts without ~/.aws/config, even when other credentials exist.
 		profile := os.Getenv("AWS_PROFILE")
-		if profile == "" {
-			profile = "default"
-		}
 		return bedrock.NewClientForModel(bedrock.Config{
 			Region:            region,
 			Profile:           profile,

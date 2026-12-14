@@ -15,6 +15,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -197,26 +198,16 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 	}
 
 	// Capture usage metrics
-	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
+	recordUsage(span, resp.Usage, resp.Metadata)
 	// types.Usage keeps the cache buckets out of InputTokens (a client that
 	// parses no cache fields reports none, and its InputTokens is the whole
-	// prompt), so the exporter adds the buckets set below once.
+	// prompt), so the exporter adds the buckets recordUsage sets once.
 	span.SetAttribute(observability.AttrLLMTokensInputIncludesCache, false)
-	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
-	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)
 	span.SetAttribute("llm.stop_reason", resp.StopReason)
 	span.SetAttribute("llm.duration_ms", duration.Milliseconds())
 
 	setGatewayAttributes(span, resp.Metadata)
-
-	// Capture cache token metrics for observability
-	if resp.Usage.CacheReadInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_read", resp.Usage.CacheReadInputTokens)
-	}
-	if resp.Usage.CacheCreationInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_write", resp.Usage.CacheCreationInputTokens)
-	}
 
 	// Capture tool calls if present
 	if len(resp.ToolCalls) > 0 {
@@ -238,16 +229,12 @@ func (p *InstrumentedProvider) Chat(ctx context.Context, messages []llmtypes.Mes
 	}
 
 	// Record success event
-	span.AddEvent("llm.call.completed", map[string]interface{}{
-		"duration_ms":           duration.Milliseconds(),
-		"input_tokens":          resp.Usage.InputTokens,
-		"output_tokens":         resp.Usage.OutputTokens,
-		"cache_read_tokens":     resp.Usage.CacheReadInputTokens,
-		"cache_creation_tokens": resp.Usage.CacheCreationInputTokens,
-		"cost_usd":              resp.Usage.CostUSD,
-		"stop_reason":           resp.StopReason,
-		"tool_calls":            len(resp.ToolCalls),
-	})
+	span.AddEvent("llm.call.completed", addUsageEventCounts(map[string]interface{}{
+		"duration_ms": duration.Milliseconds(),
+		"cost_usd":    resp.Usage.CostUSD,
+		"stop_reason": resp.StopReason,
+		"tool_calls":  len(resp.ToolCalls),
+	}, resp.Usage, resp.Metadata))
 
 	// Emit metrics
 	p.tracer.RecordMetric(observability.MetricLLMCalls, 1, map[string]string{
@@ -416,13 +403,11 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	}
 
 	// Capture usage metrics
-	span.SetAttribute("llm.tokens.input", resp.Usage.InputTokens)
+	recordUsage(span, resp.Usage, resp.Metadata)
 	// types.Usage keeps the cache buckets out of InputTokens (a client that
 	// parses no cache fields reports none, and its InputTokens is the whole
-	// prompt), so the exporter adds the buckets set below once.
+	// prompt), so the exporter adds the buckets recordUsage sets once.
 	span.SetAttribute(observability.AttrLLMTokensInputIncludesCache, false)
-	span.SetAttribute("llm.tokens.output", resp.Usage.OutputTokens)
-	span.SetAttribute("llm.tokens.total", resp.Usage.TotalTokens)
 	span.SetAttribute("llm.cost.usd", resp.Usage.CostUSD)
 	span.SetAttribute("llm.stop_reason", resp.StopReason)
 	span.SetAttribute("llm.duration_ms", duration.Milliseconds())
@@ -441,14 +426,6 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	}
 
 	setGatewayAttributes(span, resp.Metadata)
-
-	// Capture cache token metrics for observability
-	if resp.Usage.CacheReadInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_read", resp.Usage.CacheReadInputTokens)
-	}
-	if resp.Usage.CacheCreationInputTokens > 0 {
-		span.SetAttribute("llm.tokens.cache_write", resp.Usage.CacheCreationInputTokens)
-	}
 
 	// Calculate throughput (tokens per second)
 	if duration.Seconds() > 0 {
@@ -482,18 +459,14 @@ func (p *InstrumentedProvider) ChatStream(ctx context.Context, messages []llmtyp
 	}
 
 	// Record success event
-	span.AddEvent("stream.completed", map[string]interface{}{
-		"duration_ms":           duration.Milliseconds(),
-		"ttft_ms":               ttft.Milliseconds(),
-		"input_tokens":          resp.Usage.InputTokens,
-		"output_tokens":         resp.Usage.OutputTokens,
-		"cache_read_tokens":     resp.Usage.CacheReadInputTokens,
-		"cache_creation_tokens": resp.Usage.CacheCreationInputTokens,
-		"cost_usd":              resp.Usage.CostUSD,
-		"stop_reason":           resp.StopReason,
-		"tool_calls":            len(resp.ToolCalls),
-		"chunks":                tokenCount,
-	})
+	span.AddEvent("stream.completed", addUsageEventCounts(map[string]interface{}{
+		"duration_ms": duration.Milliseconds(),
+		"ttft_ms":     ttft.Milliseconds(),
+		"cost_usd":    resp.Usage.CostUSD,
+		"stop_reason": resp.StopReason,
+		"tool_calls":  len(resp.ToolCalls),
+		"chunks":      tokenCount,
+	}, resp.Usage, resp.Metadata))
 
 	// Emit standard LLM metrics (same as non-streaming)
 	p.tracer.RecordMetric(observability.MetricLLMCalls, 1, map[string]string{
@@ -554,20 +527,36 @@ const maxPreviewRunes = observability.DefaultMaxContentLength
 
 // redactPreview builds every content preview on LLM spans. Tests replace it
 // to count preview work.
-var redactPreview = observability.RedactPreview //nolint:gochecknoglobals
+var redactPreview = (*observability.Span).RedactPreview //nolint:gochecknoglobals
 
-// truncatePreview redacts credentials and PII before bounding content exported
-// to observability backends, so sensitive values crossing the truncation edge
-// do not leak fragments.
-func truncatePreview(content string) string {
-	return redactPreview(content)
+// truncatePreview redacts content before bounding it, so sensitive values
+// crossing the truncation edge do not leak fragments. The redaction follows
+// the privacy settings of the tracer that made span, for the attribute key
+// the preview is recorded under.
+func truncatePreview(span *observability.Span, key, content string) string {
+	return redactPreview(span, key, content)
 }
 
-// setRequestPreviews records the last user message as message.preview, which
-// maps to gen_ai.prompt (the Opik input column).
+// Span attributes for the content of an LLM call. input.value and output.value
+// are the OpenInference names a trace viewer shows as the call's input and
+// output.
+const (
+	attrInputValue  = "input.value"
+	attrOutputValue = "output.value"
+
+	// eventPreviewOmitted is recorded when a content preview is left out
+	// because part of it cannot be serialized. Its attributes name the
+	// attribute and the tool, never the content.
+	eventPreviewOmitted = "llm.preview.omitted"
+)
+
+// setRequestPreviews records the request's content previews on span: the last
+// user message as message.preview, which maps to gen_ai.prompt (the Opik input
+// column), and as input.value the input the model has not seen yet (see
+// newInputPreview).
 //
 // Nothing is built for a span that is not exported. A preview is redacted
-// before it is bounded, which runs every credential and PII pattern over up
+// before it is bounded, which runs the credential and PII patterns over up
 // to observability.RedactionWindowRunes runes; the truncation it replaced only
 // counted runes. Every LLM call goes through this wrapper, also when tracing
 // is off (NoOpTracer), so the unguarded call would add that cost to each call
@@ -576,44 +565,94 @@ func setRequestPreviews(span *observability.Span, messages []llmtypes.Message) {
 	if !span.IsRecording() {
 		return
 	}
-	if preview := lastUserMessagePreview(messages); preview != "" {
-		span.SetAttribute("message.preview", preview)
+	if text, ok := lastUserMessageText(messages); ok {
+		if preview := truncatePreview(span, "message.preview", text); preview != "" {
+			span.SetAttribute("message.preview", preview)
+		}
 	}
+	// Set even when empty: a call with no new input must not show a stale
+	// user message as its input.
+	span.SetAttribute(attrInputValue, newInputPreview(span, messages))
 }
 
-// setResponsePreviews records the response text as response.preview, which
-// maps to gen_ai.completion (the Opik output column), and the thinking text of
-// extended-thinking models as the llm.thinking event. Nothing is built for a
-// span that is not exported (see setRequestPreviews).
+// setResponsePreviews records the response's content previews on span: its
+// text as response.preview, which maps to gen_ai.completion (the Opik output
+// column), the thinking text of extended-thinking models as the llm.thinking
+// event and, for a response that calls tools, its text and calls as
+// output.value (see toolCallOutputPreview). Nothing is built for a span that
+// is not exported (see setRequestPreviews).
 func setResponsePreviews(span *observability.Span, resp *llmtypes.LLMResponse) {
 	if !span.IsRecording() || resp == nil {
 		return
 	}
-	if preview := truncatePreview(resp.Content); preview != "" {
+	if preview := truncatePreview(span, "response.preview", resp.Content); preview != "" {
 		span.SetAttribute("response.preview", preview)
 	}
 	if resp.Thinking != "" {
 		span.AddEvent("llm.thinking", map[string]interface{}{
-			"content": truncatePreview(resp.Thinking),
+			"content": truncatePreview(span, "content", resp.Thinking),
 		})
 	}
-}
-
-// lastUserMessagePreview returns a bounded preview of the last user message.
-// For multi-modal messages it concatenates text blocks, skipping image blocks.
-func lastUserMessagePreview(messages []llmtypes.Message) string {
-	for i := len(messages) - 1; i >= 0; i-- {
-		m := messages[i]
-		if m.Role != "user" {
-			continue
-		}
-		return truncatePreview(messageText(m))
+	if len(resp.ToolCalls) == 0 {
+		return
 	}
-	return ""
+	output, failedTool := toolCallOutputPreview(span, resp)
+	if failedTool != "" {
+		span.AddEvent(eventPreviewOmitted, map[string]interface{}{
+			"attribute": attrOutputValue,
+			"tool_name": failedTool,
+			"reason":    "tool call arguments are not JSON-serializable",
+		})
+		return
+	}
+	span.SetAttribute(attrOutputValue, output)
 }
 
-// messageText returns a message's text, joining text blocks of multi-modal
-// messages and skipping image blocks.
+// lastUserMessageText returns the text of the last user message, and whether
+// there is a user message. For multi-modal messages it concatenates text
+// blocks, skipping image blocks.
+func lastUserMessageText(messages []llmtypes.Message) (string, bool) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			return messageText(messages[i]), true
+		}
+	}
+	return "", false
+}
+
+// newInputPreview returns the redacted, bounded preview of the input the model
+// has not seen yet: the non-system messages after the last assistant message.
+// System messages (the system prompt, session context, memory injected for the
+// turn) are not input and are left out wherever they appear. A lone user
+// message is rendered as its text, as message.preview is; several messages, or
+// one that is not a user message (a tool result), are rendered one per line as
+// "role: text". It returns "" when there is no new input.
+func newInputPreview(span *observability.Span, messages []llmtypes.Message) string {
+	start := len(messages)
+	for start > 0 && messages[start-1].Role != "assistant" {
+		start--
+	}
+	newest := make([]llmtypes.Message, 0, len(messages)-start)
+	for _, m := range messages[start:] {
+		if m.Role != "system" {
+			newest = append(newest, m)
+		}
+	}
+	switch {
+	case len(newest) == 0:
+		return ""
+	case len(newest) == 1 && newest[0].Role == "user":
+		return truncatePreview(span, attrInputValue, messageText(newest[0]))
+	}
+	lines := make([]string, 0, len(newest))
+	for _, m := range newest {
+		lines = append(lines, m.Role+": "+messageText(m))
+	}
+	return truncatePreview(span, attrInputValue, strings.Join(lines, "\n"))
+}
+
+// messageText returns a message's text: its Content, else its text blocks
+// joined by spaces (image blocks are skipped).
 func messageText(m llmtypes.Message) string {
 	if m.Content != "" {
 		return m.Content
@@ -625,6 +664,26 @@ func messageText(m llmtypes.Message) string {
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+// toolCallOutputPreview returns the redacted, bounded preview of a response
+// that calls tools: its text, then one line per call as name(arguments as
+// JSON). If a call's arguments cannot be encoded as JSON, it returns "" and
+// that call's tool name: the preview is left out rather than filled with Go
+// formatting of the raw value.
+func toolCallOutputPreview(span *observability.Span, resp *llmtypes.LLMResponse) (preview, failedTool string) {
+	lines := make([]string, 0, len(resp.ToolCalls)+1)
+	if resp.Content != "" {
+		lines = append(lines, resp.Content)
+	}
+	for _, tc := range resp.ToolCalls {
+		args, err := json.Marshal(tc.Input)
+		if err != nil {
+			return "", tc.Name
+		}
+		lines = append(lines, tc.Name+"("+string(args)+")")
+	}
+	return truncatePreview(span, attrOutputValue, strings.Join(lines, "\n")), ""
 }
 
 // Ensure InstrumentedProvider implements LLMProvider interface
@@ -690,6 +749,93 @@ func (p *InstrumentedProvider) UnwrapProvider() llmtypes.LLMProvider {
 // reports for the span (llm.ResponseFacts attributes): which upstream served
 // the call, the generation id, whether a fallback was used.
 const gatewayAttributePrefix = "gateway."
+
+// usageSpanKeys are the llm.tokens.* span attributes of the usage counters.
+var usageSpanKeys = map[UsageCounter]string{ //nolint:gochecknoglobals // read-only mapping
+	UsageInput:      "llm.tokens.input",
+	UsageOutput:     "llm.tokens.output",
+	UsageTotal:      "llm.tokens.total",
+	UsageCacheRead:  "llm.tokens.cache_read",
+	UsageCacheWrite: "llm.tokens.cache_write",
+}
+
+// recordUsage records a response's usage counters on its span, following the
+// usage provenance the client wrote into the response metadata:
+//
+//   - reported: the counter is recorded, 0 included, with the value the
+//     provider reported (ReportedUsageValue): a client that kept another
+//     figure in types.Usage writes the reported one into the metadata;
+//   - unreported: the counter is left off the span and its
+//     llm.usage_unreported.<counter> flag is set, so a value the provider never
+//     sent is not recorded as a count;
+//   - estimated: as unreported, plus the llm.usage_estimated.<counter> flag
+//     and the client's value under llm.usage_estimate.<counter>, which no
+//     exporter maps to a token count;
+//   - undeclared (a client that says nothing): recorded as before usage
+//     provenance existed: input, output and total always, the cache buckets
+//     when non-zero.
+//
+// It reads types.Usage and never changes it.
+func recordUsage(span *observability.Span, u llmtypes.Usage, md map[string]interface{}) {
+	p := UsageProvenanceFrom(md)
+	// The embedded store records the types.Usage total, as it did before
+	// provenance; the span's llm.tokens.total may carry the reported total.
+	span.SetAttribute(observability.AttrLLMUsageStoredTotal, UsageValue(u, UsageTotal))
+	for _, c := range UsageCounters {
+		v := UsageValue(u, c)
+		switch p.Source(c) {
+		case UsageReported:
+			rv, _ := ReportedUsageValue(u, md, c)
+			span.SetAttribute(usageSpanKeys[c], rv)
+		case UsageUnreported:
+			span.SetAttribute(MetadataUsageUnreportedPrefix+string(c), true)
+		case UsageEstimated:
+			span.SetAttribute(MetadataUsageUnreportedPrefix+string(c), true)
+			span.SetAttribute(MetadataUsageEstimatedPrefix+string(c), true)
+			span.SetAttribute(SpanUsageEstimatePrefix+string(c), v)
+		default:
+			if c == UsageCacheRead || c == UsageCacheWrite {
+				if v > 0 {
+					span.SetAttribute(usageSpanKeys[c], v)
+				}
+				continue
+			}
+			span.SetAttribute(usageSpanKeys[c], v)
+		}
+	}
+}
+
+// usageEventKeys are the token-count attributes of the completion span events.
+var usageEventKeys = []struct { //nolint:gochecknoglobals // read-only mapping
+	counter UsageCounter
+	key     string
+}{
+	{UsageInput, "input_tokens"},
+	{UsageOutput, "output_tokens"},
+	{UsageCacheRead, "cache_read_tokens"},
+	{UsageCacheWrite, "cache_creation_tokens"},
+}
+
+// addUsageEventCounts adds the token counts of a completion span event
+// (llm.call.completed, stream.completed) to attrs, under the same rule as
+// recordUsage: a counter the provider did not report, or that the client
+// estimated, is left out, so the event does not carry it as a token count.
+// A reported counter is added with its reported value; an undeclared counter
+// is added as before.
+func addUsageEventCounts(attrs map[string]interface{}, u llmtypes.Usage, md map[string]interface{}) map[string]interface{} {
+	p := UsageProvenanceFrom(md)
+	for _, e := range usageEventKeys {
+		if p.Missing(e.counter) {
+			continue
+		}
+		if rv, ok := ReportedUsageValue(u, md, e.counter); ok {
+			attrs[e.key] = rv
+			continue
+		}
+		attrs[e.key] = UsageValue(u, e.counter)
+	}
+	return attrs
+}
 
 // setGatewayAttributes copies gateway routing metadata and the unpriced flag
 // from a response onto its span. Only string and bool values are copied: the

@@ -88,7 +88,7 @@ func (c *Client) CreateAgentSession(ctx context.Context, req CreateSessionReques
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	err = c.doJSON(ctx, http.MethodPost, "/v1/agent_sessions", nil, req, &resp)
+	err = c.doJSON(ctx, c.newBudget(), http.MethodPost, "/v1/agent_sessions", nil, req, &resp)
 	if err != nil {
 		return "", err
 	}
@@ -123,7 +123,7 @@ func (c *Client) GetAgentSession(ctx context.Context, sessionID string) (AgentSe
 	var resp struct {
 		Data AgentSession `json:"data"`
 	}
-	err = c.doJSON(ctx, http.MethodGet, "/v1/agent_sessions/"+url.PathEscape(sessionID), nil, nil, &resp)
+	err = c.doJSON(ctx, c.newBudget(), http.MethodGet, "/v1/agent_sessions/"+url.PathEscape(sessionID), nil, nil, &resp)
 	if err != nil {
 		return AgentSession{}, err
 	}
@@ -240,7 +240,8 @@ func (m UIMessage) AssistantMetadata() *AssistantMetadata {
 }
 
 // ListAgentSessionMessages returns the transcript in order, following
-// next_cursor up to the page cap. The bool reports truncation at the cap.
+// next_cursor up to the page cap. The bool reports truncation at the cap. All
+// pages share one MaxResponseBytes budget.
 func (c *Client) ListAgentSessionMessages(ctx context.Context, sessionID string) ([]UIMessage, bool, error) {
 	ctx, end := c.startSpan(ctx, "list_agent_session_messages")
 	var err error
@@ -248,6 +249,7 @@ func (c *Client) ListAgentSessionMessages(ctx context.Context, sessionID string)
 
 	path := "/v1/agent_sessions/" + url.PathEscape(sessionID) + "/messages"
 	var all []UIMessage
+	b := c.newBudget()
 	cursor := ""
 	for page := 0; page < c.maxPages; page++ {
 		q := url.Values{}
@@ -258,7 +260,7 @@ func (c *Client) ListAgentSessionMessages(ctx context.Context, sessionID string)
 			Data       []UIMessage `json:"data"`
 			NextCursor *string     `json:"next_cursor"`
 		}
-		if err = c.doJSON(ctx, http.MethodGet, path, q, nil, &resp); err != nil {
+		if err = c.doJSON(ctx, b, http.MethodGet, path, q, nil, &resp); err != nil {
 			return all, false, err
 		}
 		all = append(all, resp.Data...)
@@ -338,12 +340,48 @@ func NewTraceContext(projectNodeID, traceID string) (TraceContext, error) {
 }
 
 // DefaultToggleContexts disables web access, subagents and GraphQL mutations.
+// Chat adds each of them whose type the request does not already carry. They
+// are requested settings; what Phoenix enforces depends on its version.
 func DefaultToggleContexts() []any {
 	return []any{
 		GraphQLContext{Type: "graphql", MutationsEnabled: false},
 		ToggleContext{Type: "web_access", Enabled: false},
 		ToggleContext{Type: "subagents", Enabled: false},
 	}
+}
+
+// withDefaultContexts appends each default toggle context whose type is not
+// among contexts. A context that does not marshal to an object with a "type"
+// is an error.
+func withDefaultContexts(contexts []any) ([]any, error) {
+	have := make(map[string]bool, len(contexts))
+	for i, ctx := range contexts {
+		raw, err := json.Marshal(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("phoenix: encoding chat context %d: %w", i, err)
+		}
+		var typed struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &typed) != nil || typed.Type == "" {
+			return nil, fmt.Errorf("phoenix: chat context %d has no type", i)
+		}
+		have[typed.Type] = true
+	}
+	out := append([]any(nil), contexts...)
+	for _, def := range DefaultToggleContexts() {
+		var typ string
+		switch d := def.(type) {
+		case GraphQLContext:
+			typ = d.Type
+		case ToggleContext:
+			typ = d.Type
+		}
+		if !have[typ] {
+			out = append(out, def)
+		}
+	}
+	return out, nil
 }
 
 // ToolApproval answers one approval request.
@@ -392,19 +430,25 @@ type TextPart struct {
 	Text string `json:"text"`
 }
 
-// NewUserMessage builds a one-part user message with a fresh id.
+// NewUserMessage builds a one-part user message with a fresh id. The id must
+// be a bare 8-4-4-4-12 UUID: Phoenix stores it under a CHECK constraint
+// (agent_session_messages.valid_message_id), and any other form makes it fail
+// to save the turn and cut the reply off.
 func NewUserMessage(text string) *UserMessage {
 	return &UserMessage{
-		ID:    "loom-" + uuid.NewString(),
+		ID:    uuid.NewString(),
 		Role:  "user",
 		Parts: []TextPart{{Type: "text", Text: text}},
 	}
 }
 
 // Chat runs one turn and parses the stream to completion. The call is bounded
-// only by ctx: a PXI turn can take minutes, so callers must set a deadline.
-// A 409 is returned as *ConflictError. The returned ChatTurn is non-nil on
-// ErrStreamIncomplete so callers can still reread the transcript.
+// by ctx, not by RequestTimeout: a PXI turn can take minutes, so callers must
+// set a deadline. The stream is bounded by MaxResponseBytes (parser.MaxBytes
+// may lower it, not raise it). Contexts missing any of DefaultToggleContexts'
+// types get those defaults. A 409 is returned as *ConflictError. The returned
+// ChatTurn is non-nil on ErrStreamIncomplete and ErrResponseTooLarge so
+// callers can still reread the transcript.
 func (c *Client) Chat(ctx context.Context, sessionID string, req ChatRequest, parser StreamParserConfig) (*ChatTurn, error) {
 	ctx, end := c.startSpan(ctx, "agent_session_chat")
 	var err error
@@ -428,10 +472,14 @@ func (c *Client) Chat(ctx context.Context, sessionID string, req ChatRequest, pa
 		req.EditPermission = "manual"
 	}
 	if req.ID == "" {
-		req.ID = "loom-" + uuid.NewString()
+		req.ID = uuid.NewString()
 	}
-	if parser.MaxBytes <= 0 {
-		parser.MaxBytes = c.maxBytes
+	if req.Contexts, err = withDefaultContexts(req.Contexts); err != nil {
+		return nil, err
+	}
+	b := c.newBudget()
+	if parser.MaxBytes <= 0 || parser.MaxBytes > b.remaining {
+		parser.MaxBytes = b.remaining
 	}
 
 	body, err := json.Marshal(req)
@@ -454,7 +502,7 @@ func (c *Client) Chat(ctx context.Context, sessionID string, req ChatRequest, pa
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		data, rerr := c.readBody(resp.Body)
+		data, rerr := b.read(resp.Body)
 		if rerr != nil {
 			err = rerr
 			return nil, err

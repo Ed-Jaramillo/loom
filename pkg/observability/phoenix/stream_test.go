@@ -15,6 +15,7 @@
 package phoenix
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -70,7 +71,9 @@ func TestParseChatStream_TextAndTools(t *testing.T) {
 	assert.JSONEq(t, `{"trace_id":"abc"}`, string(tc.Input))
 	assert.JSONEq(t, `[{"span":"s1"}]`, string(tc.Output))
 	assert.Equal(t, 2, turn.ChunkCounts[ChunkTextDelta])
-	assert.Empty(t, turn.UnknownChunkSamples)
+	assert.Equal(t, 1, turn.ChunkCounts[ChunkKeyData])
+	assert.Empty(t, turn.UnknownChunkTypes)
+	assert.Zero(t, turn.ChunkCounts[ChunkKeyUnknown])
 	assert.Empty(t, turn.PendingApprovals())
 }
 
@@ -127,21 +130,64 @@ func TestParseChatStream_IncompleteStream(t *testing.T) {
 }
 
 func TestParseChatStream_UnknownChunksAndGarbage(t *testing.T) {
-	body := sse(
+	body := ": sse comment\nevent: message\nid: 7\n" + sse(
 		`{"type":"start"}`,
-		`{"type":"brand-new-chunk","foo":1}`,
-		`not json at all`,
+		`{"type":"brand-new-chunk","foo":"UNKNOWN-CONTENT"}`,
+		`not json at all UNPARSEABLE-CONTENT`,
+		`{"type":"other-new-chunk","foo":"UNKNOWN-CONTENT"}`,
+		`{"type":"brand-new-chunk","foo":"UNKNOWN-CONTENT"}`,
+		`{"type":"text-delta","id":"t","delta":"still parsing"}`,
 		`{"type":"finish"}`,
 		`[DONE]`,
-	) + ": sse comment\nevent: message\nid: 7\n"
+	)
 	turn, err := ParseChatStream(strings.NewReader(body), StreamParserConfig{MaxUnknownSamples: 1})
 	require.NoError(t, err)
-	assert.Equal(t, 1, turn.ChunkCounts["brand-new-chunk"])
-	assert.Equal(t, 1, turn.ChunkCounts["<unparseable>"])
-	// Cap of one sample: the first unknown wins.
-	require.Len(t, turn.UnknownChunkSamples, 1)
-	assert.Contains(t, turn.UnknownChunkSamples[0], "brand-new-chunk")
-	assert.ElementsMatch(t, []string{"<unparseable>", "brand-new-chunk", "finish", "start"}, turn.ChunkTypes())
+	assert.Equal(t, "still parsing", turn.Text, "parsing continues after unknown chunks")
+	assert.Equal(t, 3, turn.ChunkCounts[ChunkKeyUnknown])
+	assert.Equal(t, 1, turn.ChunkCounts[ChunkKeyUnparseable])
+	// Sample of one type: the first unknown type wins; later types are only
+	// counted under ChunkKeyUnknown.
+	assert.Equal(t, map[string]int{"brand-new-chunk": 2}, turn.UnknownChunkTypes)
+	assert.ElementsMatch(t, []string{ChunkKeyUnparseable, ChunkKeyUnknown, "finish", "start", "text-delta"}, turn.ChunkTypes())
+
+	out, err := json.Marshal(turn)
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "UNKNOWN-CONTENT", "unknown chunk content is not kept")
+	assert.NotContains(t, string(out), "UNPARSEABLE-CONTENT")
+}
+
+func TestParseChatStream_UnknownTypeNameBounded(t *testing.T) {
+	long := strings.Repeat("z", 500)
+	body := sse(`{"type":"`+long+`"}`, `{"type":"finish"}`)
+	turn, err := ParseChatStream(strings.NewReader(body), StreamParserConfig{})
+	require.NoError(t, err)
+	require.Len(t, turn.UnknownChunkTypes, 1)
+	for k, n := range turn.UnknownChunkTypes {
+		assert.LessOrEqual(t, len(k), maxChunkTypeBytes+len("..."))
+		assert.Equal(t, 1, n)
+	}
+}
+
+func TestParseChatStream_MetadataAndInputError(t *testing.T) {
+	body := sse(
+		`{"type":"start","messageId":"a","messageMetadata":{"first":true}}`,
+		`{"type":"message-metadata","messageMetadata":{"phoenix":{"type":"assistant"}}}`,
+		`{"type":"tool-input-start","toolCallId":"c","toolName":"t","providerExecuted":true,"dynamic":true}`,
+		`{"type":"tool-input-delta","toolCallId":"c","inputTextDelta":"{"}`,
+		`{"type":"tool-input-error","toolCallId":"c","input":{"bad":1},"errorText":"invalid input"}`,
+		`{"type":"finish"}`,
+	)
+	turn, err := ParseChatStream(strings.NewReader(body), StreamParserConfig{})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"phoenix":{"type":"assistant"}}`, string(turn.MessageMetadata))
+	require.Len(t, turn.ToolCalls, 1)
+	tc := turn.ToolCalls[0]
+	assert.Equal(t, ToolStateOutputError, tc.State)
+	assert.Equal(t, "invalid input", tc.ErrorText)
+	assert.True(t, tc.ProviderExecuted)
+	assert.True(t, tc.Dynamic)
+	assert.JSONEq(t, `{"bad":1}`, string(tc.Input))
+	assert.Equal(t, 1, turn.ChunkCounts[ChunkToolInputDelta])
 }
 
 func TestParseChatStream_PayloadCap(t *testing.T) {
@@ -167,7 +213,9 @@ func TestParseChatStream_ByteCap(t *testing.T) {
 	}
 	chunks = append(chunks, `{"type":"finish"}`)
 	turn, err := ParseChatStream(strings.NewReader(sse(chunks...)), StreamParserConfig{MaxBytes: 1024})
-	require.NoError(t, err)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrResponseTooLarge)
+	require.NotNil(t, turn)
 	assert.True(t, turn.Truncated)
 	assert.False(t, turn.Complete)
 	assert.Less(t, len(turn.Text), 2000)

@@ -41,6 +41,7 @@
    sentinel:
      phoenix:
        base_url: http://10.27.87.243:6006
+       allow_insecure_http: true   # plain http to a non-loopback host; omit for https or localhost
        project: default
        api_key_env: PHOENIX_API_KEY
        assistant:
@@ -163,7 +164,7 @@ The tool returns a JSON object. Fields the agent should read:
 | `approvals_unresolved` | True when the approval cap was hit with approvals pending |
 | `usage` | Token usage summed over PXI's messages, when Phoenix reported it |
 | `assistant_trace_ids` | PXI's own Phoenix trace IDs, for reading its cost back |
-| `stream_chunk_types`, `unknown_chunk_samples` | What the response stream carried; non-empty samples mean Phoenix changed its protocol |
+| `stream_chunk_types`, `unknown_chunk_types` | What the response stream carried; a non-empty `unknown_chunk_types` (type names and counts, no content) means Phoenix changed its protocol |
 | `warnings` | Incomplete streams, transcript read failures, PXI error chunks |
 | `phoenix_session_id` | The ephemeral session, for finding it in Phoenix |
 
@@ -244,7 +245,7 @@ spec:
 | Result error `PHOENIX_SESSION` | Phoenix could not create a session on the model | Configure the provider in Phoenix **Settings → AI Providers**; check `model.provider` and `model_name` |
 | Result error `PHOENIX_CHAT` mentioning `agent_session_model_stale` | Phoenix changed the session's model | Fix `sentinel.phoenix.assistant.model` to match what Phoenix accepts |
 | `approvals_unresolved: true` | PXI kept proposing state-changing tools | Rephrase the question, or allow a specific read-only tool via `approve_tools` |
-| `unknown_chunk_samples` non-empty | Phoenix emits chunk types this version does not know | File an issue with the samples; the answer is still assembled from the transcript |
+| `unknown_chunk_types` non-empty | Phoenix emits chunk types this version does not know | File an issue naming the types; the answer is still assembled from the transcript |
 
 ## What Is Not Implemented
 

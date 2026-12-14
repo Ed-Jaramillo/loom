@@ -36,9 +36,9 @@ import (
 func TestInstrumentedProvider_NoPreviewWorkWhenNotRecording(t *testing.T) {
 	var calls atomic.Int64
 	original := redactPreview
-	redactPreview = func(s string) string {
+	redactPreview = func(span *observability.Span, key, s string) string {
 		calls.Add(1)
-		return original(s)
+		return original(span, key, s)
 	}
 	t.Cleanup(func() { redactPreview = original })
 
@@ -83,7 +83,7 @@ func TestInstrumentedProvider_NoPreviewWorkWhenNotRecording(t *testing.T) {
 			calls.Store(0)
 			tracer := newMockTracer()
 			call(t, tracer)
-			assert.EqualValues(t, 3, calls.Load(), "message, response and thinking previews")
+			assert.EqualValues(t, 4, calls.Load(), "message, input, response and thinking previews")
 
 			require.Len(t, tracer.spans, 1)
 			span := tracer.spans[0]

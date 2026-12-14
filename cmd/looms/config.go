@@ -714,6 +714,11 @@ type ObservabilityConfig struct {
 	OTLPHeaders      map[string]string `mapstructure:"otlp_headers"`       // e.g. Authorization: Bearer <key>
 	OTLPInsecure     bool              `mapstructure:"otlp_insecure"`      // Use plaintext HTTP (local dev only)
 	OTLPIncludeSpans []string          `mapstructure:"otlp_include_spans"` // Span name prefixes to export; empty = all
+	// OTLPRecordEvalRuns keeps writing the embedded-mode eval_runs record
+	// (storage_type: sqlite, sqlite_path, flush_interval) while spans are
+	// exported over OTLP. Rows are written before export redaction. Default
+	// false.
+	OTLPRecordEvalRuns bool `mapstructure:"otlp_record_eval_runs"`
 
 	// PreviewMaxChars bounds each text preview recorded on spans (prompts,
 	// completions, LLM input messages, tool arguments and results), in runes.
@@ -978,8 +983,15 @@ type SentinelConfig struct {
 
 // SentinelPhoenixConfig configures the narrow Phoenix REST client.
 type SentinelPhoenixConfig struct {
-	// BaseURL is the Phoenix origin, e.g. "http://10.27.87.243:6006".
+	// BaseURL is the Phoenix origin, e.g. "https://phoenix.example". Plain
+	// http is accepted for loopback hosts, and for other hosts only with
+	// AllowInsecureHTTP.
 	BaseURL string `mapstructure:"base_url"`
+
+	// AllowInsecureHTTP accepts a plain-http base_url on a non-loopback host
+	// (a Phoenix on a trusted network that serves only http). The API key,
+	// prompts and answers then travel in cleartext. Default false.
+	AllowInsecureHTTP bool `mapstructure:"allow_insecure_http"`
 
 	// Project is the default Phoenix project traces are looked up in.
 	Project string `mapstructure:"project"`
@@ -2269,6 +2281,15 @@ func (c *Config) Validate() error {
 			// cmd_serve.go will apply this override before building the tracer.
 			if c.Observability.OTLPEndpoint == "" && observability.ResolveOTLPEndpointEnv() == "" {
 				return fmt.Errorf("observability.otlp_endpoint is required when mode=otel (set otlp_endpoint, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_ENDPOINT, or LOOM_OTLP_ENDPOINT)")
+			}
+			if c.Observability.OTLPRecordEvalRuns {
+				if c.Observability.StorageType != "sqlite" {
+					return fmt.Errorf("observability.otlp_record_eval_runs requires observability.storage_type: sqlite (got: %q)", c.Observability.StorageType)
+				}
+				// On a single-database install the record goes to loom.db.
+				if c.Observability.SQLitePath == "" && !c.singleDatabase() {
+					return fmt.Errorf("observability.otlp_record_eval_runs requires observability.sqlite_path")
+				}
 			}
 		case "none":
 			// No-op mode: no validation needed

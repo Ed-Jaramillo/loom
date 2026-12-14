@@ -15,13 +15,24 @@
 // Package phoenix is a narrow REST client for Arize Phoenix.
 //
 // The client exposes only the endpoints Loom's Go code needs: project lookup,
-// span and trace listing, and the agent-session routes that drive Phoenix's
-// assistant headlessly. There is no generic request escape hatch, so a holder
-// of the client cannot reach Phoenix's DELETE, user or API-key endpoints.
+// the server version, span and trace listing, and the agent-session routes
+// that drive Phoenix's assistant headlessly. There is no generic request
+// method, so a holder of the client cannot reach Phoenix's DELETE, user or
+// API-key endpoints. The client is not read-only: it creates agent sessions
+// and sends chat turns.
+//
+// Every operation is bounded: a per-request timeout for non-streaming
+// requests, a byte budget shared by all responses of one operation (all pages
+// of a listing, all chunks of a chat stream), and a page limit for listings.
+//
+// The API key is sent only to the configured origin. A redirect to another
+// origin, including an https-to-http downgrade on the same host, is followed
+// without the Authorization header.
 //
 // The client was written against the Phoenix 20.22.0 OpenAPI document
 // ("Arize-Phoenix REST API" 1.0). Request and response types mirror that
-// document; fields Loom does not use are not modelled.
+// document; fields Loom does not use are not modelled. Other Phoenix versions
+// are not checked.
 package phoenix
 
 import (
@@ -31,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -44,52 +56,70 @@ const (
 	DefaultRequestTimeout = 15 * time.Second
 	// DefaultMaxPages bounds how many pages a List* call follows.
 	DefaultMaxPages = 20
-	// DefaultMaxResponseBytes bounds one response body.
+	// DefaultMaxResponseBytes bounds the bytes one operation reads, summed
+	// over all of its responses (every page, every retry, every stream chunk).
 	DefaultMaxResponseBytes int64 = 8 << 20
 	// DefaultRetryBackoff is the base backoff between retried GET requests.
 	DefaultRetryBackoff = 200 * time.Millisecond
 	// defaultRetryAttempts is the total number of attempts for a retryable GET.
 	defaultRetryAttempts = 3
+	// maxRedirects matches net/http's default redirect limit.
+	maxRedirects = 10
 
-	// AttrMetaAgent marks spans emitted by Sentinel's own Phoenix traffic so an
-	// exporter can keep them out of the project they describe.
+	// AttrMetaAgent marks spans emitted by the client's own Phoenix traffic so
+	// an exporter could keep them apart from the traces they read. No exporter
+	// in Loom reads this attribute yet.
 	AttrMetaAgent = "loom.meta_agent"
 	// MetaAgentSentinel is the AttrMetaAgent value for Sentinel.
 	MetaAgentSentinel = "sentinel"
+	// AttrOperation names the client operation on its span.
+	AttrOperation = "phoenix.operation"
 )
 
 // Config configures a Client.
 type Config struct {
-	// BaseURL is the Phoenix origin, e.g. "http://phoenix.example:6006".
+	// BaseURL is the Phoenix origin, e.g. "https://phoenix.example". It may
+	// carry a path prefix. It must not contain user info, a query or a
+	// fragment. Plain http is accepted only for loopback hosts (localhost,
+	// 127.0.0.0/8, ::1), unless AllowInsecureHTTP is set.
 	BaseURL string
-	// APIKey is sent as "Authorization: Bearer <key>". It is never logged or
-	// included in errors.
+	// AllowInsecureHTTP accepts a plain-http BaseURL on a non-loopback host,
+	// for a Phoenix that serves only http on a trusted network. The API key
+	// and every prompt and answer then cross the network in cleartext, so it
+	// is off by default and must be set explicitly.
+	AllowInsecureHTTP bool
+	// APIKey is sent as "Authorization: Bearer <key>" to the BaseURL origin
+	// only. It is never included in errors or spans. The client does not log.
 	APIKey string
 	// RequestTimeout bounds each non-streaming request. Zero means
-	// DefaultRequestTimeout. Streaming chat requests are bounded only by the
+	// DefaultRequestTimeout. Streaming chat requests are bounded by the
 	// caller's context.
 	RequestTimeout time.Duration
 	// MaxPages bounds how many pages a List* call follows. Zero means
 	// DefaultMaxPages.
 	MaxPages int
-	// MaxResponseBytes bounds each response body. Zero means
-	// DefaultMaxResponseBytes. A body over the cap fails the call with
-	// ErrResponseTooLarge.
+	// MaxResponseBytes bounds the bytes one operation reads over all of its
+	// responses. Zero means DefaultMaxResponseBytes. An operation over the
+	// limit fails with ErrResponseTooLarge.
 	MaxResponseBytes int64
 	// RetryBackoff is the base backoff for retried GET requests. Zero means
 	// DefaultRetryBackoff.
 	RetryBackoff time.Duration
-	// HTTPClient is optional. Its own Timeout must be zero or longer than any
-	// streaming chat turn; the client applies RequestTimeout per request.
+	// HTTPClient is optional. The client uses a shallow copy and wraps its
+	// CheckRedirect so that the API key does not follow a redirect to another
+	// origin. Its own Timeout must be zero or longer than any streaming chat
+	// turn; the client applies RequestTimeout per request.
 	HTTPClient *http.Client
 	// Tracer is optional. When set, each call opens a "phoenix.rest.<op>" span
-	// tagged AttrMetaAgent=MetaAgentSentinel.
+	// tagged AttrMetaAgent=MetaAgentSentinel. Spans carry the operation name
+	// and, on failure, a status-only error; never the key, prompts or bodies.
 	Tracer observability.Tracer
 }
 
 // Client talks to one Phoenix deployment.
 type Client struct {
 	baseURL      string
+	origin       string
 	apiKey       string
 	timeout      time.Duration
 	maxPages     int
@@ -105,21 +135,21 @@ func New(cfg Config) (*Client, error) {
 	if base == "" {
 		return nil, errors.New("phoenix: base URL is required")
 	}
-	u, err := url.Parse(base)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("phoenix: invalid base URL %q", base)
+	u, err := validateBaseURL(base, cfg.AllowInsecureHTTP)
+	if err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("phoenix: API key is required")
 	}
 	c := &Client{
 		baseURL:      base,
+		origin:       originOf(u),
 		apiKey:       cfg.APIKey,
 		timeout:      cfg.RequestTimeout,
 		maxPages:     cfg.MaxPages,
 		maxBytes:     cfg.MaxResponseBytes,
 		retryBackoff: cfg.RetryBackoff,
-		http:         cfg.HTTPClient,
 		tracer:       cfg.Tracer,
 	}
 	if c.timeout <= 0 {
@@ -134,17 +164,92 @@ func New(cfg Config) (*Client, error) {
 	if c.retryBackoff <= 0 {
 		c.retryBackoff = DefaultRetryBackoff
 	}
-	if c.http == nil {
-		c.http = &http.Client{}
-	}
+	c.http = c.isolatingHTTPClient(cfg.HTTPClient)
 	return c, nil
 }
 
-// BaseURL returns the configured Phoenix origin.
+// validateBaseURL checks the base URL. Errors never echo the URL, because a
+// rejected URL may carry a password in its user info.
+func validateBaseURL(base string, allowInsecureHTTP bool) (*url.URL, error) {
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("phoenix: base URL is not a valid absolute URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, errors.New("phoenix: base URL scheme must be http or https")
+	}
+	if u.User != nil {
+		return nil, errors.New("phoenix: base URL must not contain user info")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, errors.New("phoenix: base URL must not contain a query")
+	}
+	if u.Fragment != "" || strings.Contains(base, "#") {
+		return nil, errors.New("phoenix: base URL must not contain a fragment")
+	}
+	if scheme == "http" && !allowInsecureHTTP && !isLoopbackHost(u.Hostname()) {
+		return nil, fmt.Errorf("phoenix: base URL host %q uses cleartext http; use https (http is accepted only for loopback hosts)", u.Hostname())
+	}
+	return u, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// originOf returns scheme://host:port with the scheme's default port filled
+// in, so "https://h" and "https://h:443" compare equal.
+func originOf(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+}
+
+// isolatingHTTPClient returns a copy of hc (or a new client) whose redirect
+// policy removes the Authorization header from any redirected request whose
+// origin differs from the base URL's. An https-to-http redirect on the same
+// host is an origin change, so it is covered.
+func (c *Client) isolatingHTTPClient(hc *http.Client) *http.Client {
+	out := &http.Client{}
+	if hc != nil {
+		cp := *hc
+		out = &cp
+	}
+	next := out.CheckRedirect
+	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if originOf(req.URL) != c.origin {
+			req.Header.Del("Authorization")
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("phoenix: stopped after %d redirects", maxRedirects)
+		}
+		return nil
+	}
+	return out
+}
+
+// BaseURL returns the configured Phoenix base URL.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// ErrResponseTooLarge is returned when a response body exceeds MaxResponseBytes.
-var ErrResponseTooLarge = errors.New("phoenix: response body exceeds configured cap")
+// ErrResponseTooLarge is returned when an operation's responses exceed
+// MaxResponseBytes in total.
+var ErrResponseTooLarge = errors.New("phoenix: response exceeds the operation byte limit")
 
 // APIError is a non-2xx response that is not an agent-session conflict.
 // Body is truncated and never contains the request's credentials.
@@ -194,21 +299,80 @@ func IsConflict(err error, code string) bool {
 
 const maxErrorBodyBytes = 2048
 
-// startSpan opens a client span when a tracer is configured.
+// budget is the byte allowance one operation has left, shared by all of its
+// responses.
+type budget struct {
+	limit     int64
+	remaining int64
+}
+
+func (c *Client) newBudget() *budget {
+	return &budget{limit: c.maxBytes, remaining: c.maxBytes}
+}
+
+// read reads r within the remaining budget and fails when r is larger.
+func (b *budget) read(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, b.remaining+1))
+	if int64(len(data)) > b.remaining {
+		b.remaining = 0
+		return nil, b.tooLarge()
+	}
+	b.remaining -= int64(len(data))
+	if err != nil {
+		return nil, fmt.Errorf("phoenix: reading response: %w", err)
+	}
+	return data, nil
+}
+
+func (b *budget) tooLarge() error {
+	return fmt.Errorf("%w (%d bytes)", ErrResponseTooLarge, b.limit)
+}
+
+// startSpan opens a client span when a tracer is configured. The span records
+// only the operation and, on failure, spanError(err).
 func (c *Client) startSpan(ctx context.Context, op string) (context.Context, func(error)) {
 	if c.tracer == nil {
 		return ctx, func(error) {}
 	}
 	ctx, span := c.tracer.StartSpan(ctx, "phoenix.rest."+op,
 		observability.WithAttribute(AttrMetaAgent, MetaAgentSentinel),
-		observability.WithAttribute("phoenix.operation", op),
+		observability.WithAttribute(AttrOperation, op),
 	)
 	return ctx, func(err error) {
 		if err != nil {
-			span.RecordError(err)
+			span.RecordError(spanError(err))
 		}
 		c.tracer.EndSpan(span)
 	}
+}
+
+// spanError reduces err to what a span may carry: status codes, conflict
+// codes and error classes, never response bodies, request URLs (their queries
+// may hold caller filters) or prompt text.
+func spanError(err error) error {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return fmt.Errorf("phoenix: %s %s returned HTTP %d", apiErr.Method, apiErr.Path, apiErr.StatusCode)
+	}
+	var ce *ConflictError
+	if errors.As(err, &ce) {
+		return errors.New("phoenix: conflict " + ce.Code)
+	}
+	switch {
+	case errors.Is(err, ErrResponseTooLarge):
+		return ErrResponseTooLarge
+	case errors.Is(err, ErrStreamIncomplete):
+		return ErrStreamIncomplete
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("phoenix: transport error: %T", urlErr.Err)
+	}
+	return errors.New("phoenix: request failed")
 }
 
 // newRequest builds an authenticated request. query may be nil.
@@ -223,7 +387,7 @@ func (c *Client) newRequest(ctx context.Context, method, path string, query url.
 	}
 	req, err := http.NewRequestWithContext(ctx, method, full, rdr)
 	if err != nil {
-		return nil, fmt.Errorf("phoenix: building %s %s: %w", method, path, err)
+		return nil, fmt.Errorf("phoenix: building %s %s request", method, path)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Accept", "application/json")
@@ -233,19 +397,35 @@ func (c *Client) newRequest(ctx context.Context, method, path string, query url.
 	return req, nil
 }
 
-// doJSON performs a non-streaming request with RequestTimeout, decodes a 2xx
-// body into out (when out is non-nil) and maps other statuses to errors.
-// GET requests are retried on 429, 502, 503, 504 and transport errors.
-func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, in, out any) error {
+// doJSON performs a non-streaming request (see doRaw) and decodes a non-empty
+// 2xx body into out when out is non-nil.
+func (c *Client) doJSON(ctx context.Context, b *budget, method, path string, query url.Values, in, out any) error {
 	var body []byte
 	if in != nil {
-		b, err := json.Marshal(in)
+		data, err := json.Marshal(in)
 		if err != nil {
 			return fmt.Errorf("phoenix: encoding %s %s body: %w", method, path, err)
 		}
-		body = b
+		body = data
 	}
+	data, err := c.doRaw(ctx, b, method, path, query, body)
+	if err != nil {
+		return err
+	}
+	if out == nil || len(data) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("phoenix: decoding %s %s response: %w", method, path, err)
+	}
+	return nil
+}
 
+// doRaw performs a non-streaming request with RequestTimeout per attempt and
+// returns a 2xx body; other statuses map to errors. GET requests are retried
+// on 429, 502, 503, 504 and transport errors; other methods are sent once.
+// Every attempt's body counts against b.
+func (c *Client) doRaw(ctx context.Context, b *budget, method, path string, query url.Values, body []byte) ([]byte, error) {
 	attempts := 1
 	if method == http.MethodGet {
 		attempts = defaultRetryAttempts
@@ -254,55 +434,50 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
-			wait := c.retryBackoff << uint(attempt-1)
+			timer := time.NewTimer(c.retryBackoff << uint(attempt-1))
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
 			}
 		}
-		retry, err := c.doJSONOnce(ctx, method, path, query, body, out)
+		data, retry, err := c.doOnce(ctx, b, method, path, query, body)
 		if err == nil {
-			return nil
+			return data, nil
 		}
 		lastErr = err
 		if !retry || ctx.Err() != nil {
-			return err
+			return nil, err
 		}
 	}
-	return lastErr
+	return nil, lastErr
 }
 
-// doJSONOnce performs one attempt. The bool reports whether the failure is
+// doOnce performs one attempt. The bool reports whether the failure is
 // retryable.
-func (c *Client) doJSONOnce(ctx context.Context, method, path string, query url.Values, body []byte, out any) (bool, error) {
+func (c *Client) doOnce(ctx context.Context, b *budget, method, path string, query url.Values, body []byte) ([]byte, bool, error) {
 	rctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
 	req, err := c.newRequest(rctx, method, path, query, body)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return true, fmt.Errorf("phoenix: %s %s: %w", method, path, err)
+		return nil, true, fmt.Errorf("phoenix: %s %s: %w", method, path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := c.readBody(resp.Body)
+	data, err := b.read(resp.Body)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return retryableStatus(resp.StatusCode), c.statusError(method, path, resp.StatusCode, data)
+		return nil, retryableStatus(resp.StatusCode), c.statusError(method, path, resp.StatusCode, data)
 	}
-	if out == nil || len(data) == 0 {
-		return false, nil
-	}
-	if err := json.Unmarshal(data, out); err != nil {
-		return false, fmt.Errorf("phoenix: decoding %s %s response: %w", method, path, err)
-	}
-	return false, nil
+	return data, false, nil
 }
 
 func retryableStatus(code int) bool {
@@ -311,18 +486,6 @@ func retryableStatus(code int) bool {
 		return true
 	}
 	return false
-}
-
-// readBody reads at most maxBytes from r and fails when the body is larger.
-func (c *Client) readBody(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, c.maxBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("phoenix: reading response: %w", err)
-	}
-	if int64(len(data)) > c.maxBytes {
-		return nil, ErrResponseTooLarge
-	}
-	return data, nil
 }
 
 // statusError maps a non-2xx response to ConflictError or APIError.
@@ -361,7 +524,7 @@ func (c *Client) GetProject(ctx context.Context, identifier string) (Project, er
 	var resp struct {
 		Data Project `json:"data"`
 	}
-	err = c.doJSON(ctx, http.MethodGet, "/v1/projects/"+url.PathEscape(identifier), nil, nil, &resp)
+	err = c.doJSON(ctx, c.newBudget(), http.MethodGet, "/v1/projects/"+url.PathEscape(identifier), nil, nil, &resp)
 	if err != nil {
 		return Project{}, err
 	}
@@ -374,24 +537,9 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	var err error
 	defer func() { end(err) }()
 
-	rctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	req, err := c.newRequest(rctx, http.MethodGet, "/arize_phoenix_version", nil, nil)
+	var data []byte
+	data, err = c.doRaw(ctx, c.newBudget(), http.MethodGet, "/arize_phoenix_version", nil, nil)
 	if err != nil {
-		return "", err
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		err = fmt.Errorf("phoenix: GET /arize_phoenix_version: %w", err)
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := c.readBody(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		err = c.statusError(http.MethodGet, "/arize_phoenix_version", resp.StatusCode, data)
 		return "", err
 	}
 	return strings.Trim(strings.TrimSpace(string(data)), `"`), nil

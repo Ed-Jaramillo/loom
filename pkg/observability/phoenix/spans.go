@@ -113,6 +113,8 @@ func (q SpanQuery) values() url.Values {
 }
 
 // ListSpans lists spans in a project, following next_cursor up to the page cap.
+// All pages share one MaxResponseBytes budget; a listing over it fails with
+// ErrResponseTooLarge and returns the pages read so far.
 func (c *Client) ListSpans(ctx context.Context, project string, q SpanQuery) (SpanPage, error) {
 	ctx, end := c.startSpan(ctx, "list_spans")
 	var err error
@@ -129,6 +131,7 @@ func (c *Client) ListSpans(ctx context.Context, project string, q SpanQuery) (Sp
 	}
 
 	var page SpanPage
+	b := c.newBudget()
 	cursor := ""
 	for page.PagesFetched < maxPages {
 		values := q.values()
@@ -139,7 +142,7 @@ func (c *Client) ListSpans(ctx context.Context, project string, q SpanQuery) (Sp
 			Data       []Span  `json:"data"`
 			NextCursor *string `json:"next_cursor"`
 		}
-		if err = c.doJSON(ctx, http.MethodGet, path, values, nil, &resp); err != nil {
+		if err = c.doJSON(ctx, b, http.MethodGet, path, values, nil, &resp); err != nil {
 			return page, err
 		}
 		page.PagesFetched++
@@ -225,6 +228,7 @@ func (q TraceQuery) values() url.Values {
 }
 
 // ListTraces lists traces in a project, following next_cursor up to the page cap.
+// All pages share one MaxResponseBytes budget, as for ListSpans.
 func (c *Client) ListTraces(ctx context.Context, project string, q TraceQuery) (TracePage, error) {
 	ctx, end := c.startSpan(ctx, "list_traces")
 	var err error
@@ -241,6 +245,7 @@ func (c *Client) ListTraces(ctx context.Context, project string, q TraceQuery) (
 	}
 
 	var page TracePage
+	b := c.newBudget()
 	cursor := ""
 	for page.PagesFetched < maxPages {
 		values := q.values()
@@ -251,7 +256,7 @@ func (c *Client) ListTraces(ctx context.Context, project string, q TraceQuery) (
 			Data       []Trace `json:"data"`
 			NextCursor *string `json:"next_cursor"`
 		}
-		if err = c.doJSON(ctx, http.MethodGet, path, values, nil, &resp); err != nil {
+		if err = c.doJSON(ctx, b, http.MethodGet, path, values, nil, &resp); err != nil {
 			return page, err
 		}
 		page.PagesFetched++

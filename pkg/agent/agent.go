@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -720,6 +721,16 @@ func WithoutTools() Option {
 	return func(a *Agent) {
 		a.disableToolSurface = true
 	}
+}
+
+// ToolsDisabled reports whether the agent was constructed with WithoutTools().
+// This reflects the immutable per-agent zero-tool policy, not whether the
+// agent's tool registry currently happens to be empty.
+func (a *Agent) ToolsDisabled() bool {
+	if a == nil {
+		return false
+	}
+	return a.disableToolSurface
 }
 
 // isBuiltinToolSuppressed reports whether the named tool has been suppressed
@@ -1462,7 +1473,7 @@ func (a *Agent) workflowCommPromptSupplement() string {
 // calls manage_skills with the load action for that skill. Returns an empty
 // string when no skill library is wired or when skills are disabled.
 func (a *Agent) skillMenuPromptSupplement() string {
-	if a.skillOrchestrator == nil {
+	if a.skillOrchestrator == nil || a.isBuiltinToolSuppressed("manage_skills") {
 		return ""
 	}
 	lib := a.skillOrchestrator.GetLibrary()
@@ -1516,7 +1527,7 @@ func (a *Agent) skillMenuPromptSupplement() string {
 // taskBoardPromptSupplement returns instructions for agents with task board enabled.
 // Returns empty string when task board is not available.
 func (a *Agent) taskBoardPromptSupplement() string {
-	if a.taskManager == nil || a.taskBoardConfig == nil || !a.taskBoardConfig.Enabled {
+	if a.taskManager == nil || a.taskBoardConfig == nil || !a.taskBoardConfig.Enabled || a.isBuiltinToolSuppressed("task_board") {
 		return ""
 	}
 	return `
@@ -1563,7 +1574,7 @@ func (a *Agent) checkAndRegisterTaskBoardTool() {
 	}
 
 	tbTool := NewTaskBoardTool(a.taskManager, a.taskDecomposer, a.GetID(), a.currentLLM(), a.taskBoardConfig)
-	a.tools.Register(tbTool)
+	a.RegisterTool(tbTool)
 }
 
 // checkAndRegisterManageSkillsTool registers the manage_skills builtin whenever
@@ -1625,7 +1636,7 @@ func (a *Agent) checkAndRegisterLoadPatternTool() {
 		return
 	}
 
-	a.RegisterTool(NewLoadPatternTool(a.orchestrator))
+	a.RegisterTool(NewLoadPatternTool(a.orchestrator, a))
 }
 
 // buildTaskContext queries the task store and builds a compact context block
@@ -1844,6 +1855,14 @@ func truncateID(id string) string {
 // This context is used to inject dynamic communication instructions into the system prompt.
 func (a *Agent) SetWorkflowCommunicationContext(ctx *WorkflowCommunicationContext) {
 	a.workflowCommContext = ctx
+	if ctx == nil {
+		return
+	}
+	if tool, ok := a.tools.Get("send_message"); ok {
+		if workflowAware, ok := tool.(interface{ SetWorkflowName(string) }); ok {
+			workflowAware.SetWorkflowName(ctx.WorkflowName)
+		}
+	}
 }
 
 // formatWorkflowCommunicationInstructions renders an agent's team block: the
@@ -1949,14 +1968,14 @@ func (a *Agent) getGuidanceMessage(ctx context.Context, key string, vars map[str
 // getErrorMessage loads an error message from PromptRegistry or returns default.
 // Used for structured error messages with context variables.
 // Format: errors.{category}.{type} (e.g., "errors.llm.timeout", "errors.tool_execution.invalid_input")
-//
-//nolint:unused // Infrastructure for future error message integration
 func (a *Agent) getErrorMessage(ctx context.Context, category string, errorType string, vars map[string]interface{}) string {
-	// Try loading from PromptRegistry
+	// Try loading from PromptRegistry. A rendered message that still holds an
+	// uninterpolated {{placeholder}} (a custom prompt referencing a variable
+	// the caller did not supply) is never shown: the fallback runs.
 	if a.prompts != nil {
 		fullKey := fmt.Sprintf("errors.%s.%s", category, errorType)
 		msg, err := a.prompts.Get(ctx, fullKey, vars)
-		if err == nil && msg != "" {
+		if err == nil && msg != "" && !strings.Contains(msg, "{{") {
 			return msg
 		}
 	}
@@ -2056,14 +2075,16 @@ func hasTextBlock(blocks []ContentBlock) bool {
 // to avoid bloating OTLP traces with large message bodies.
 const maxPreviewLen = observability.DefaultMaxContentLength
 
-// truncatePreview redacts credentials and PII before bounding s to maxPreviewLen
-// runes, so sensitive values crossing the truncation edge do not leak fragments.
+// truncatePreview redacts s before bounding it to maxPreviewLen runes, so
+// sensitive values crossing the truncation edge do not leak fragments. The
+// redaction follows the privacy settings of the tracer that made span, for
+// the attribute key the preview is recorded under.
 //
-// Call it only for a span that IsRecording. Redacting runs every credential
-// and PII pattern over the preview window, and the agent builds its spans
+// Call it only for a span that IsRecording. Redacting runs the credential
+// and PII patterns over the preview window, and the agent builds its spans
 // also when tracing is off (NoOpTracer), where the result is dropped.
-func truncatePreview(s string) string {
-	return observability.RedactPreview(s)
+func truncatePreview(span *observability.Span, key, s string) string {
+	return span.RedactPreview(key, s)
 }
 
 // chat runs the full conversation lifecycle — span setup, user-message
@@ -2113,7 +2134,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	span.SetAttribute(observability.AttrSessionID, sessionID)
 	span.SetAttribute("message.length", len(userMessage))
 	if span.IsRecording() {
-		span.SetAttribute("message.preview", truncatePreview(userMessage))
+		span.SetAttribute("message.preview", truncatePreview(span, "message.preview", userMessage))
 	}
 	if p.reportContentBlocks {
 		span.SetAttribute("message.content_blocks", len(p.contentBlocks))
@@ -2125,6 +2146,33 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	span.SetAttribute("llm.model", currentLLM.Model())
 	span.SetAttribute("config.max_turns", a.config.MaxTurns)
 	span.SetAttribute("config.max_tool_executions", a.config.MaxToolExecutions)
+	span.SetAttribute("config.max_iterations", a.config.MaxIterations)
+	span.SetAttribute("config.max_context_tokens", a.config.MaxContextTokens)
+	span.SetAttribute("config.self_healing", a.config.EnableSelfHealing)
+	span.SetAttribute("config.retry_max_attempts", a.config.Retry.MaxRetries)
+	span.SetAttribute("config.output_token_cb_threshold", a.config.OutputTokenCBThreshold)
+	// Loop-shape identifier for Harness-Bench-style attribution: results are
+	// meaningful at the model+loop-configuration level. Flows to OTLP as
+	// loom.config.loop_fingerprint and into EvalRun.ConfigurationJSON.
+	span.SetAttribute("config.loop_fingerprint", a.getLoopFingerprint())
+	span.SetAttribute("config.output_verification", a.config.OutputVerification != nil)
+
+	// One turn per session at a time (session_turn_lock.go). Taken after the
+	// span starts so the wait is visible on the turn; a turn that arrives while
+	// another runs (a user message during a workflow injection) waits instead of
+	// interleaving its rows with the running turn's.
+	lockWaitStart := time.Now()
+	unlockSession, err := a.lockSession(ctx, sessionID)
+	if err != nil {
+		span.RecordError(err)
+		span.Status = observability.Status{Code: observability.StatusError, Message: err.Error()}
+		return nil, fmt.Errorf("waiting for the running turn on session %s: %w", sessionID, err)
+	}
+	defer unlockSession()
+	if waited := time.Since(lockWaitStart); waited >= sessionTurnWaitReportThreshold {
+		span.SetAttribute("session.turn_wait_ms", waited.Milliseconds())
+		span.AddEvent("session.turn_waited", map[string]interface{}{"wait_ms": waited.Milliseconds()})
+	}
 
 	// Record conversation started event
 	startedEvent := map[string]interface{}{
@@ -2357,6 +2405,15 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 			"duration_ms": duration.Milliseconds(),
 		})
 
+		// Attribute the failure to any patterns loaded during this chat
+		// (cost 0: no usable usage total on the error path).
+		if recorded := a.recordPatternEffectiveness(ctx, sessionID, err, nil, 0, duration); len(recorded) > 0 {
+			span.AddEvent("pattern.effectiveness_recorded", map[string]interface{}{
+				"patterns": recorded,
+				"success":  false,
+			})
+		}
+
 		a.tracer.RecordMetric("agent.conversations.failed", 1, map[string]string{
 			observability.AttrSessionID: sessionID,
 		})
@@ -2416,6 +2473,17 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 		span.RecordError(err)
 	}
 
+	// Attribute the conversation outcome to any patterns loaded during this
+	// chat (whole-conversation semantics; final-call cost as the total until
+	// a running conversation total exists).
+	if recorded := a.recordPatternEffectiveness(ctx, sessionID, nil, response.Metadata, response.Usage.CostUSD, duration); len(recorded) > 0 {
+		span.AddEvent("pattern.effectiveness_recorded", map[string]interface{}{
+			"patterns": recorded,
+			"success":  true,
+			"cost_usd": response.Usage.CostUSD,
+		})
+	}
+
 	// Record success metrics and span attributes
 	span.Status = observability.Status{
 		Code: observability.StatusOK,
@@ -2437,7 +2505,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	span.SetAttribute("conversation.stop_reason", response.Metadata["stop_reason"])
 	span.SetAttribute("response.length", len(response.Content))
 	if span.IsRecording() {
-		span.SetAttribute("response.preview", truncatePreview(response.Content))
+		span.SetAttribute("response.preview", truncatePreview(span, "response.preview", response.Content))
 	}
 
 	// Check if we hit limits
@@ -3191,6 +3259,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	var hygieneLast *hygiene.EnforcementOutcome // last outcome, surfaced into Response.Metadata
 	var prevToolNames []string                  // names advertised on this turn's previous provider call; nil before the first
 	var turnUsage Usage                         // every LLM call of this turn, summed
+	var verifState verificationState            // output-verification bookkeeping (behavior.output_policy)
 
 	// Self-healing orchestrator (Tier 1 recovery).
 	var recovery *recoveryOrchestrator
@@ -3649,10 +3718,10 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		// redaction work would be thrown away.
 		if span.IsRecording() {
 			if llmResp.Thinking != "" {
-				llmEvent["thinking"] = truncateString(observability.RedactWindow(llmResp.Thinking), 2000)
+				llmEvent["thinking"] = truncateString(span.RedactWindow("thinking", llmResp.Thinking), 2000)
 			}
 			if llmResp.Content != "" {
-				llmEvent["response_preview"] = truncateString(observability.RedactWindow(llmResp.Content), 500)
+				llmEvent["response_preview"] = truncateString(span.RedactWindow("response_preview", llmResp.Content), 500)
 			}
 		}
 		// Include tool call names for quick scan
@@ -3906,11 +3975,57 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 				continue
 			}
 
+			// Final-output verification (behavior.output_policy). Runs after
+			// hygiene so the post-fixup answer is what gets verified. On
+			// failure with retries remaining, feedback was injected — re-enter
+			// the loop for a revised answer.
+			vRetry, vOutcome := a.runOutputVerification(ctx, session, content, &verifState)
+			if verifState.judged {
+				// The judge call is a call of this turn: count it, and bill it
+				// on the row that carries this answer's cost (the final row, or
+				// the next row after a retry).
+				addUsage(&turnUsage, verifState.judgeUsage)
+				turnCalls++
+				addUsage(&unbilled, verifState.judgeUsage)
+				addUsage(&carried, verifState.judgeUsage)
+			}
+			if vRetry {
+				span.AddEvent("output_verification.retry_injected", map[string]interface{}{
+					"attempt": verifState.attempts,
+					"reason":  preview(verifState.lastError, 200),
+				})
+				continue
+			}
+			switch vOutcome {
+			case verificationPassed:
+				span.AddEvent("output_verification.passed", map[string]interface{}{
+					"attempts": verifState.attempts,
+				})
+			case verificationFailed:
+				span.AddEvent("output_verification.exhausted", map[string]interface{}{
+					"attempts":   verifState.attempts,
+					"last_error": preview(verifState.lastError, 200),
+				})
+			case verificationInconclusive:
+				span.AddEvent("output_verification.judge_inconclusive", nil)
+			}
+			if vOutcome != "" {
+				span.SetAttribute("verification.attempts", verifState.attempts)
+				span.SetAttribute("verification.outcome", string(vOutcome))
+			}
+
 			meta := map[string]interface{}{
 				"turns":           turnCount,
 				"tool_executions": toolExecutionCount,
 				"stop_reason":     llmResp.StopReason,
 				"empty_retried":   emptyRetried,
+			}
+			if vOutcome != "" {
+				meta["output_verification"] = string(vOutcome)
+				meta["output_verification_attempts"] = verifState.attempts
+				if vOutcome == verificationFailed {
+					meta["output_verification_error"] = verifState.lastError
+				}
 			}
 			if hygieneLast != nil {
 				meta["hygiene_policy"] = hygieneLast.Policy.String()
@@ -3970,22 +4085,6 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			a.moveRefusedRowCost(ctx, session, row, span)
 		}
 
-		// HITL park pre-scan (park.go): with park enabled and the batch's
-		// assistant row durable, a batch needing a human decision ends the
-		// turn HERE — before anything executes. A non-durable assistant row
-		// skips parking (a request row must never strand against a missing
-		// batch) and the batch dispatches inline, fail-closed.
-		//
-		// Durable means BOTH: a store exists, and the write to it did not
-		// fail. PersistMessage returns nil when no store is configured, so
-		// assistantPersisted alone reports success for a batch that was never
-		// written anywhere — exactly the stranding this gate exists to stop.
-		if a.hitlPark != nil && assistantPersisted && a.memory.HasStore() {
-			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, turnCalls, tools); parkErr != nil {
-				return nil, parkErr
-			}
-		}
-
 		// Execute tool calls with per-turn cap and deduplication.
 		// MaxIterations limits how many tool calls are executed from a single
 		// LLM response. Excess calls get "turn_limit_exceeded" error results.
@@ -4015,6 +4114,27 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			stepIndex:          thisStep,
 			parkableTail:       a.hitlPark != nil && assistantPersisted && a.memory.HasStore(),
 			batchIDCount:       batchIDCount,
+			answeredCalls:      truncatedToolCallIndexes(llmResp, tools),
+			outputTokens:       llmResp.Usage.OutputTokens,
+		}
+
+		// HITL park pre-scan (park.go): with park enabled and the batch's
+		// assistant row durable, a batch needing a human decision ends the
+		// turn HERE — before anything executes. Cut-off calls in answeredCalls
+		// are skipped by the pre-scan and recorded on the park request so
+		// ResumeChat writes their OUTPUT_TRUNCATED rows in batch order. A
+		// non-durable assistant row skips parking (a request row must never
+		// strand against a missing batch) and the batch dispatches inline,
+		// fail-closed.
+		//
+		// Durable means BOTH: a store exists, and the write to it did not
+		// fail. PersistMessage returns nil when no store is configured, so
+		// assistantPersisted alone reports success for a batch that was never
+		// written anywhere — exactly the stranding this gate exists to stop.
+		if a.hitlPark != nil && assistantPersisted && a.memory.HasStore() {
+			if parkErr := a.maybeParkBatch(ctx, session, llmResp, turnUsage, turnCalls, tools, st.answeredCalls); parkErr != nil {
+				return nil, parkErr
+			}
 		}
 
 		a.dispatchBatch(ctx, session, llmResp.ToolCalls, st)
@@ -4098,6 +4218,8 @@ type batchState struct {
 	turnToolCount   int
 	turnDedup       map[string]*shuttle.Result
 	pendingSidecars []Message
+	answeredCalls   map[int]bool
+	outputTokens    int
 
 	stepIndex int // the execution-event-log step this batch's calls are recorded under
 	// stepErr is set when stepIndex could not be resolved. No call may be
@@ -4283,10 +4405,7 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 	// Execute tool with tracing — always created
 	toolCtx, toolSpan := ctx.Tracer().StartSpan(ctx, "agent.tool_execution")
 	toolSpan.SetAttribute("tool_name", toolCall.Name)
-	toolSpan.SetAttribute("tool.name", toolCall.Name)
-	if args, mErr := json.Marshal(toolCall.Input); mErr == nil {
-		toolSpan.SetAttribute("message.preview", truncatePreview(string(args)))
-	}
+	setToolSpanInput(toolSpan, toolCall)
 	if st.barrierReason != "" {
 		toolSpan.SetAttribute("dispatch.parallel", false)
 		toolSpan.SetAttribute("dispatch.barrier_reason", st.barrierReason)
@@ -4450,20 +4569,7 @@ func addToolExecutionEvent(st *batchState, pc *preparedCall, result *shuttle.Res
 
 // endToolSpan records a settled call's outcome on its tool span and ends it.
 func endToolSpan(ctx Context, toolSpan *observability.Span, result *shuttle.Result, err error) {
-	if err != nil {
-		toolSpan.RecordError(err)
-	} else if result != nil && !result.Success && result.Error != nil {
-		toolSpan.RecordError(fmt.Errorf("%s: %s", result.Error.Code, result.Error.Message))
-		toolSpan.SetAttribute("error.code", result.Error.Code)
-		toolSpan.SetAttribute("error.message", result.Error.Message)
-	}
-	toolSpan.SetAttribute("success", fmt.Sprintf("%t", err == nil && (result == nil || result.Success)))
-	if result != nil {
-		toolSpan.SetAttribute("execution_time_ms", fmt.Sprintf("%d", result.ExecutionTimeMs))
-		if out, mErr := json.Marshal(result); mErr == nil {
-			toolSpan.SetAttribute("response.preview", truncatePreview(string(out)))
-		}
-	}
+	recordToolSpanOutcome(toolSpan, result, err)
 	ctx.Tracer().EndSpan(toolSpan)
 }
 
@@ -4725,6 +4831,21 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 
 	addUsage(&turnUsage, finalResp.Usage)
 	turnCalls++
+
+	synthMeta := map[string]interface{}{
+		"turns":           turnCount + 1, // Include synthesis turn
+		"tool_executions": toolExecutionCount,
+		"max_turns_hit":   turnCount >= a.config.MaxTurns,
+		"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
+		"synthesized":     true,
+	}
+	if a.config.OutputVerification != nil {
+		// The synthesized answer is produced after the loop budget is spent;
+		// verifying it could not retry, so verification is skipped — stated,
+		// never silent.
+		synthMeta["output_verification"] = "skipped_budget_exhausted"
+	}
+
 	return &Response{
 		Content:        content,
 		Usage:          finalResp.Usage,
@@ -4733,13 +4854,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 		TurnLLMCalls:   turnCalls,
 		ToolExecutions: allToolExecutions,
 		Thinking:       finalResp.Thinking,
-		Metadata: map[string]interface{}{
-			"turns":           turnCount + 1, // Include synthesis turn
-			"tool_executions": toolExecutionCount,
-			"max_turns_hit":   turnCount >= a.config.MaxTurns,
-			"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
-			"synthesized":     true,
-		},
+		Metadata:       synthMeta,
 	}, nil
 }
 
@@ -5432,7 +5547,7 @@ func (a *Agent) graphMemoryNote(ctx context.Context, session *types.Session) str
 		return ""
 	}
 	if span.IsRecording() {
-		span.SetAttribute("recall.query", truncatePreview(searchQuery))
+		span.SetAttribute("recall.query", truncatePreview(span, "recall.query", searchQuery))
 	}
 
 	// Gather candidate memories from multiple sources.
@@ -6537,11 +6652,19 @@ func (a *Agent) SetCommunicationPolicy(policy *communication.PolicyManager) {
 	a.commPolicy = policy
 }
 
-// truncateString truncates a string to maxLen characters with ellipsis.
-// Used for span attributes to avoid huge trace payloads.
+// truncateString truncates a string to at most maxLen bytes with ellipsis.
+// The cut backs up to a rune boundary so a multibyte character is never split:
+// invalid UTF-8 in a span attribute makes the OTLP/protobuf exporter reject the
+// whole batch. Used for span attributes to avoid huge trace payloads.
 func truncateString(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
+	}
+	if maxLen < 0 {
+		maxLen = 0
+	}
+	for maxLen > 0 && !utf8.RuneStart(s[maxLen]) {
+		maxLen--
 	}
 	return s[:maxLen] + "..."
 }
