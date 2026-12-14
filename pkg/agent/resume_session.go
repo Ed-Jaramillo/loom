@@ -91,7 +91,10 @@ func (a *Agent) ResumeSession(ctx context.Context, sessionID string) (traceRespo
 	// Same order as ResumeChat and ResolveExecutionGap: the in-process lock
 	// first, then the lease. A caller waiting on the lock then holds no lease,
 	// so it cannot keep another replica's resume out while it queues.
-	unlock := a.lockSession(sessionID)
+	unlock, err := a.lockSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 
 	// The session lease keeps a live turn, another resume, or a second
@@ -745,7 +748,10 @@ func (a *Agent) ResolveExecutionGap(ctx context.Context, sessionID string, outco
 	}
 
 	ctx = session.WithSessionID(ctx, sessionID)
-	unlock := a.lockSession(sessionID)
+	unlock, err := a.lockSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	ctx, releaseLease, err := a.holdSessionLease(ctx, sessionID)
 	if err != nil {
