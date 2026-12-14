@@ -81,8 +81,13 @@ type Config struct {
 	// BaseURL is the Phoenix origin, e.g. "https://phoenix.example". It may
 	// carry a path prefix. It must not contain user info, a query or a
 	// fragment. Plain http is accepted only for loopback hosts (localhost,
-	// 127.0.0.0/8, ::1).
+	// 127.0.0.0/8, ::1), unless AllowInsecureHTTP is set.
 	BaseURL string
+	// AllowInsecureHTTP accepts a plain-http BaseURL on a non-loopback host,
+	// for a Phoenix that serves only http on a trusted network. The API key
+	// and every prompt and answer then cross the network in cleartext, so it
+	// is off by default and must be set explicitly.
+	AllowInsecureHTTP bool
 	// APIKey is sent as "Authorization: Bearer <key>" to the BaseURL origin
 	// only. It is never included in errors or spans. The client does not log.
 	APIKey string
@@ -130,7 +135,7 @@ func New(cfg Config) (*Client, error) {
 	if base == "" {
 		return nil, errors.New("phoenix: base URL is required")
 	}
-	u, err := validateBaseURL(base)
+	u, err := validateBaseURL(base, cfg.AllowInsecureHTTP)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +170,7 @@ func New(cfg Config) (*Client, error) {
 
 // validateBaseURL checks the base URL. Errors never echo the URL, because a
 // rejected URL may carry a password in its user info.
-func validateBaseURL(base string) (*url.URL, error) {
+func validateBaseURL(base string, allowInsecureHTTP bool) (*url.URL, error) {
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" {
 		return nil, errors.New("phoenix: base URL is not a valid absolute URL")
@@ -183,7 +188,7 @@ func validateBaseURL(base string) (*url.URL, error) {
 	if u.Fragment != "" || strings.Contains(base, "#") {
 		return nil, errors.New("phoenix: base URL must not contain a fragment")
 	}
-	if scheme == "http" && !isLoopbackHost(u.Hostname()) {
+	if scheme == "http" && !allowInsecureHTTP && !isLoopbackHost(u.Hostname()) {
 		return nil, fmt.Errorf("phoenix: base URL host %q uses cleartext http; use https (http is accepted only for loopback hosts)", u.Hostname())
 	}
 	return u, nil

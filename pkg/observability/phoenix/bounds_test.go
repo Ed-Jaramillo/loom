@@ -74,6 +74,19 @@ func TestNew_BaseURLRules(t *testing.T) {
 	}
 }
 
+// AllowInsecureHTTP is the explicit opt-in for a plain-http Phoenix on a
+// non-loopback host; the other URL rules still apply.
+func TestNew_AllowInsecureHTTP(t *testing.T) {
+	for _, u := range []string{"http://phoenix.example:6006", "http://10.0.0.5:6006"} {
+		c, err := New(Config{BaseURL: u, APIKey: "the-key", AllowInsecureHTTP: true})
+		require.NoError(t, err, u)
+		require.NotNil(t, c)
+	}
+	_, err := New(Config{BaseURL: "http://user:pw@10.0.0.5:6006", APIKey: "the-key", AllowInsecureHTTP: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "user info")
+}
+
 // recordingServer records the Authorization header of every request.
 type recordingServer struct {
 	*httptest.Server

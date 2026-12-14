@@ -164,6 +164,8 @@ func ensureConfigDefaults(config *loomv1.AgentConfig) {
 // protected_recent_turns, max_failed_fold_rounds) on the agent's memory.
 func directAgentOptions(config *loomv1.AgentConfig) []agent.Option {
 	opts := []agent.Option{agent.WithConfig(agent.RegistryAgentConfig(config, nil))}
+	// Per-agent tools.disabled: no tool is ever registered on this agent,
+	// including later server wiring.
 	if config.GetTools().GetDisabled() {
 		opts = append(opts, agent.WithoutTools())
 	}

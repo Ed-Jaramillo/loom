@@ -62,7 +62,7 @@ func TestNewServedAgent_LoadAndReloadToolPolicy(t *testing.T) {
 			if previous != nil {
 				assert.NotSame(t, previous, ag)
 			}
-			registerYAMLBuiltinTools(ag, cfg, nil, zap.NewNop(), "", "test")
+			registerYAMLBuiltinTools(ag, cfg, nil, zap.NewNop(), "", "test", nil)
 
 			// Server wiring after construction must not restore tools on the
 			// disabled replacement. Ordinary agents still accept that wiring.

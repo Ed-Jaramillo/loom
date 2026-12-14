@@ -48,7 +48,8 @@ agent:
 				assert.Equal(t, "claude-3-5-sonnet-20241022", config.Llm.Model)
 				// Check defaults
 				assert.Equal(t, int32(4096), config.Llm.MaxTokens)
-				assert.Equal(t, float32(0.7), config.Llm.Temperature)
+				// Unset temperature stays 0: the server or provider default applies.
+				assert.Equal(t, float32(0), config.Llm.Temperature)
 			},
 		},
 		{
