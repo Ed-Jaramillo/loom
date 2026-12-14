@@ -297,7 +297,12 @@ func (t *EmbeddedTracer) spanToEvalRun(span *Span) *storage.EvalRun {
 
 	// Token count - check multiple possible attribute names
 	tokenCount := int32(0)
-	if tokens, ok := span.Attributes["llm.tokens.total"].(int); ok {
+	// The stored total is the types.Usage total the span recorded (see
+	// AttrLLMUsageStoredTotal), so a reported total that differs from it does
+	// not change the store or its aggregates.
+	if tokens, ok := span.Attributes[AttrLLMUsageStoredTotal].(int); ok {
+		tokenCount = safeInt32(tokens)
+	} else if tokens, ok := span.Attributes["llm.tokens.total"].(int); ok {
 		tokenCount = safeInt32(tokens)
 	} else if tokens, ok := span.Attributes["llm.tokens.total"].(int32); ok {
 		tokenCount = tokens
@@ -307,6 +312,12 @@ func (t *EmbeddedTracer) spanToEvalRun(span *Span) *storage.EvalRun {
 		tokenCount = safeInt32(tokens)
 	} else if tokens, ok := span.Attributes["token_count"].(int32); ok {
 		tokenCount = tokens
+	} else if tokens, ok := span.Attributes[AttrLLMUsageEstimateTotal].(int); ok {
+		// A total the provider did not report is left off the span as a
+		// token count; when the client estimated it (the stream chunk-count
+		// fallback), the estimate keeps the stored count, and the SUM/AVG
+		// over it, what they were before usage provenance.
+		tokenCount = safeInt32(tokens)
 	}
 
 	// Keep the hierarchy and precise timing alongside attributes so persisted
