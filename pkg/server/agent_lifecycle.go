@@ -163,7 +163,11 @@ func ensureConfigDefaults(config *loomv1.AgentConfig) {
 // provider, tools, a session store and the compression profile (thresholds,
 // protected_recent_turns, max_failed_fold_rounds) on the agent's memory.
 func directAgentOptions(config *loomv1.AgentConfig) []agent.Option {
-	return []agent.Option{agent.WithConfig(agent.RegistryAgentConfig(config, nil))}
+	opts := []agent.Option{agent.WithConfig(agent.RegistryAgentConfig(config, nil))}
+	if config.GetTools().GetDisabled() {
+		opts = append(opts, agent.WithoutTools())
+	}
+	return opts
 }
 
 // CreateAgentFromConfig creates a new agent from the provided configuration or config file path.
