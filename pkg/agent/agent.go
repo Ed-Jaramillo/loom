@@ -3125,8 +3125,11 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		defer func() { a.endTrajectoryTurn(ctx, retResp, retErr) }()
 	}
 	// Start trace span — always created; NoOpTracer handles disabled case
-	_, span := ctx.Tracer().StartSpan(ctx, "agent.conversation_loop")
+	loopCtx, span := ctx.Tracer().StartSpan(ctx, "agent.conversation_loop")
 	defer ctx.Tracer().EndSpan(span)
+	// The loop is the actual parent of its model, tool and memory operations.
+	// Use the child context without losing the turn's task or trajectory state.
+	ctx = withSpanContext(ctx, loopCtx)
 
 	session := ctx.Session()
 
@@ -4148,6 +4151,7 @@ type preparedCall struct {
 	index     int
 	dedupKey  string
 	toolSpan  *observability.Span
+	toolCtx   context.Context // span-bearing context for operations executed by this call
 	intentErr error
 	// projection is the advertised tool set runCall attaches to the call's
 	// context; noProjection means attach none (a resumed batch with no
@@ -4263,7 +4267,7 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 	}
 
 	// Execute tool with tracing — always created
-	_, toolSpan := ctx.Tracer().StartSpan(ctx, "agent.tool_execution")
+	toolCtx, toolSpan := ctx.Tracer().StartSpan(ctx, "agent.tool_execution")
 	toolSpan.SetAttribute("tool_name", toolCall.Name)
 	if st.barrierReason != "" {
 		toolSpan.SetAttribute("dispatch.parallel", false)
@@ -4284,7 +4288,7 @@ func (a *Agent) prepareCall(ctx Context, session *Session, toolCall ToolCall, i 
 	// narrowed by the resume-time set (completeParkedBatch); with no record
 	// the call gets no projection and a script engine fails closed. Read here,
 	// in the sequential front half, so a parallel group sees the same set.
-	pc = &preparedCall{call: toolCall, index: i, dedupKey: dedupKey, toolSpan: toolSpan, intentErr: intentErr, noProjection: st.noProjection}
+	pc = &preparedCall{call: toolCall, index: i, dedupKey: dedupKey, toolSpan: toolSpan, toolCtx: toolCtx, intentErr: intentErr, noProjection: st.noProjection}
 	if !st.noProjection && st.tools != nil {
 		pc.projection = *st.tools
 	}
@@ -4325,9 +4329,11 @@ func (a *Agent) settleUnrecordedCall(ctx Context, session *Session, pc *prepared
 // cache or the transcript — settleCall owns all of those. See runTool for the
 // shared state executor.Execute can still reach.
 func (a *Agent) runCall(ctx Context, pc *preparedCall, sessionID string) (*shuttle.Result, error) {
-	callCtx := ctx
+	// Install the call's recorded span before its projection wrapper, so any
+	// spans started within the tool are descendants of agent.tool_execution.
+	callCtx := withSpanContext(ctx, pc.toolCtx)
 	if !pc.noProjection {
-		callCtx = withAdvertisedProjection(ctx, pc.projection)
+		callCtx = withAdvertisedProjection(callCtx, pc.projection)
 	}
 	if !a.trajectoryEnabled(ctx) {
 		return a.runTool(callCtx, pc.call.Name, pc.call.Input, sessionID)
