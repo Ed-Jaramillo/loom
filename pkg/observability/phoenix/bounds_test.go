@@ -354,7 +354,8 @@ func TestClient_SpansCarryNoSecrets(t *testing.T) {
 	for _, s := range spans {
 		names = append(names, s.Name)
 		assert.Equal(t, MetaAgentSentinel, s.Attributes[AttrMetaAgent])
-		dump := fmt.Sprintf("%+v", *s)
+		// Every exported field (a Span holds an atomic and must not be copied).
+		dump := fmt.Sprintf("%+v %+v %+v %+v %+v", s.Name, s.Attributes, s.ResourceAttributes, s.Events, s.Status)
 		for _, secret := range []string{key, body, prompt, answer} {
 			assert.NotContains(t, dump, secret, "span %s", s.Name)
 		}
