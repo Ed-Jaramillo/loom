@@ -177,7 +177,11 @@ func TestWovenWorkflow_StartupKeepsValidatedWorkerInstances(t *testing.T) {
 		ErrWorkflowParticipantToolsDisabled, "later startups must reject the disabled replacement")
 }
 
-func TestWovenWorkflow_RegistryWorkersKeepExactLookup(t *testing.T) {
+// A registry-listed worker that is not loaded under its workflow-prefixed name
+// resolves to its base agent (#606 lookup order). The tools-disabled policy
+// then applies to that base agent: an enabled one starts, a disabled one
+// rejects the workflow before any side effect.
+func TestWovenWorkflow_RegistryWorkersResolveBaseAgent(t *testing.T) {
 	for _, disabled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "enabled_base", true: "disabled_base"}[disabled], func(t *testing.T) {
 			coordinator := agent.NewAgent(nil, nil, agent.WithName("lookup-policy"))
@@ -203,16 +207,27 @@ func TestWovenWorkflow_RegistryWorkersKeepExactLookup(t *testing.T) {
 				"lookup-policy": coordinator, "worker": base,
 			}, registry)
 
-			require.NoError(t, srv.spawnWorkflowSubAgents(context.Background(), coordinator, "lookup-policy", GenerateSessionID()))
+			err = srv.spawnWorkflowSubAgents(context.Background(), coordinator, "lookup-policy", GenerateSessionID())
 			srv.workflowSubAgentsMu.RLock()
 			activeCount := len(srv.workflowSubAgents)
+			var workerStarted bool
 			for _, wctx := range srv.workflowSubAgents {
-				assert.NotSame(t, base, wctx.agent, "a missing registry worker must not fall back to a base-name agent")
+				if wctx.agent == base {
+					workerStarted = true
+				}
 			}
 			srv.workflowSubAgentsMu.RUnlock()
-			assert.Equal(t, 1, activeCount, "only the coordinator should start, as with exact lookup on main")
 			_, registered := srv.messageQueue.GetNotificationChannel("lookup-policy:worker")
-			assert.False(t, registered)
+			if disabled {
+				require.ErrorIs(t, err, ErrWorkflowParticipantToolsDisabled)
+				assert.Zero(t, activeCount, "a rejected workflow starts nothing")
+				assert.False(t, registered)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, workerStarted, "the registry worker resolves to its loaded base agent")
+			assert.Equal(t, 2, activeCount, "the coordinator and the worker start")
+			assert.True(t, registered)
 		})
 	}
 }

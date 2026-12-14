@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1827,16 +1828,16 @@ func logWorkflowParticipantRejected(logger *zap.Logger, operation string, err er
 		zap.Error(err))
 }
 
-// resolveWorkflowSubAgent resolves a workflow sub-agent by its workflow-prefixed ID,
-// falling back to its base agent name or matching workflow metadata in the registry.
+// resolveWorkflowSubAgent preserves exact workflow addressing before trying a base
+// name or an unambiguous, same-workflow registry match. It only resolves live agents.
 func (s *MultiAgentServer) resolveWorkflowSubAgent(agentID string, baseAgentNames ...string) (*agent.Agent, string, error) {
 	subAgent, resolvedID, err := s.getAgent(agentID)
-	if err == nil && subAgent != nil {
+	if err == nil {
 		return subAgent, resolvedID, nil
 	}
 
 	parts := strings.SplitN(agentID, ":", 2)
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return nil, "", err
 	}
 	workflowName := parts[0]
@@ -1854,27 +1855,53 @@ func (s *MultiAgentServer) resolveWorkflowSubAgent(agentID string, baseAgentName
 	}
 
 	subAgent, resolvedID, err = s.getAgent(baseAgentName)
-	if err == nil && subAgent != nil {
+	if err == nil {
 		return subAgent, resolvedID, nil
 	}
 
+	var matchedAgent *agent.Agent
+	var matchedID string
+	var matches []string
 	if s.registry != nil {
-		configs := s.registry.ListConfigs()
-		for _, config := range configs {
-			if config.Metadata["workflow"] == workflowName && config.Metadata["role"] != "coordinator" {
-				if strings.HasSuffix(config.Name, roleName) || strings.Contains(config.Name, roleName) {
-					if s.logger != nil {
-						s.logger.Info("Found matching agent in registry via workflow metadata search",
-							zap.String("role_name", roleName),
-							zap.String("found_agent", config.Name))
-					}
-					subAgent, resolvedID, err = s.getAgent(config.Name)
-					if err == nil && subAgent != nil {
-						return subAgent, resolvedID, nil
-					}
-				}
+		for _, config := range s.registry.ListConfigs() {
+			if config.Metadata["workflow"] != workflowName || config.Metadata["role"] == "coordinator" {
+				continue
 			}
+
+			name := config.Name
+			if prefix, unprefixed, ok := strings.Cut(name, ":"); ok {
+				if prefix != workflowName || unprefixed != roleName {
+					continue
+				}
+				name = unprefixed
+			}
+			// Match a hyphen-delimited role, not a fragment of another role.
+			if !strings.Contains("-"+name+"-", "-"+roleName+"-") {
+				continue
+			}
+
+			candidate, candidateID, candidateErr := s.getAgent(config.Name)
+			if candidateErr != nil {
+				continue
+			}
+			matchedAgent, matchedID = candidate, candidateID
+			matches = append(matches, config.Name)
 		}
+	}
+
+	if len(matches) > 1 {
+		sort.Strings(matches)
+		return nil, "", status.Errorf(codes.FailedPrecondition,
+			"ambiguous workflow agent %q: matching live agents %v; use an exact workflow-prefixed or base name", agentID, matches)
+	}
+	if matchedAgent != nil {
+		if s.logger != nil {
+			s.logger.Info("Found matching agent in registry via workflow metadata search",
+				zap.String("workflow", workflowName),
+				zap.String("role_name", roleName),
+				zap.String("found_agent", matches[0]))
+		}
+		return matchedAgent, matchedID, nil
 	}
 
 	return nil, "", fmt.Errorf("failed to get agent (tried '%s', '%s', and registry search): %w", agentID, baseAgentName, err)
@@ -2133,7 +2160,7 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 	}
 	resolvedWorkers := make([]resolvedWorkflowWorker, 0, len(subAgentIDs))
 	for _, subAgentID := range subAgentIDs {
-		subAgent, _, err := s.getAgent(subAgentID)
+		subAgent, _, err := s.resolveWorkflowSubAgent(subAgentID)
 		if err != nil {
 			s.logger.Warn("Failed to get sub-agent",
 				zap.String("sub_agent", subAgentID),
