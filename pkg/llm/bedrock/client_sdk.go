@@ -72,9 +72,7 @@ func NewSDKClient(cfg Config) (*SDKClient, error) {
 	if cfg.MaxTokens == 0 {
 		cfg.MaxTokens = DefaultBedrockMaxTokens
 	}
-	if cfg.Temperature == 0 {
-		cfg.Temperature = DefaultBedrockTemperature
-	}
+	// Temperature 0 means not configured; requests leave it out.
 
 	// Build AWS config for Bedrock.
 	// Bearer token is highest priority — skip SigV4 credential loading entirely.
@@ -196,6 +194,43 @@ func (c *SDKClient) Name() string {
 // Model returns the model identifier.
 func (c *SDKClient) Model() string {
 	return c.modelID
+}
+
+// MaxTokens returns the max_tokens this client sends on each request
+// (types.MaxTokensReporter). The agent reads it to fit a step in flight
+// against the prompt the provider accepts.
+func (c *SDKClient) MaxTokens() int { return int(c.maxTokens) }
+
+// ThinkingOffWhenSuppressed reports whether a request marked by
+// llm.ContextSuppressThinking goes out with thinking off
+// (types.ThinkingSuppressionReporter). The agent asks it before it records a
+// marked send. The answer comes from thinkingConfig, the builder of the
+// request's thinking field (llm.SuppressionTurnsThinkingOff): true only when
+// the unmarked request carries enabled+budget thinking and the mark removes
+// it.
+func (c *SDKClient) ThinkingOffWhenSuppressed() bool {
+	return llm.SuppressionTurnsThinkingOff(c.thinkingForm)
+}
+
+// ThinkingForm returns the thinking form an unmarked request carries
+// (types.ThinkingSuppressionReporter), read from thinkingConfig. The agent
+// records it on the llm.thinking_suppressed event.
+func (c *SDKClient) ThinkingForm() string {
+	return c.thinkingForm(context.Background())
+}
+
+// thinkingForm names the thinking field that thinkingConfig builds for ctx
+// (types.ThinkingForm*). ThinkingOffWhenSuppressed and ThinkingForm call it.
+func (c *SDKClient) thinkingForm(ctx context.Context) string {
+	t := c.thinkingConfig(ctx)
+	switch {
+	case t.OfAdaptive != nil:
+		return llmtypes.ThinkingFormAdaptive
+	case t.OfEnabled != nil:
+		return llmtypes.ThinkingFormBudget
+	default:
+		return llmtypes.ThinkingFormNone
+	}
 }
 
 // requiresStreaming reports whether the Anthropic SDK would reject a
@@ -322,7 +357,7 @@ func (c *SDKClient) thinkingEnabled(ctx context.Context) bool {
 // off. Omitting the field takes the API default, which is the only value
 // thinking accepts.
 func (c *SDKClient) temperatureParam(ctx context.Context) param.Opt[float64] {
-	if c.thinkingEnabled(ctx) {
+	if c.thinkingEnabled(ctx) || c.temperature == 0 {
 		return param.Opt[float64]{}
 	}
 	return anthropic.Float(c.temperature)

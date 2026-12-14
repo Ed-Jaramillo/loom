@@ -63,15 +63,15 @@ Support:
 
 	// Server flags
 	rootCmd.PersistentFlags().Int("port", 60051, "gRPC server port")
-	rootCmd.PersistentFlags().String("host", "0.0.0.0", "gRPC server host")
+	rootCmd.PersistentFlags().String("host", defaultServerHost, "gRPC and HTTP bind host (remote access requires TLS and required JWT auth)")
 	rootCmd.PersistentFlags().Int("http-port", 5006, "HTTP/REST+SSE server port (0=disabled)")
-	rootCmd.PersistentFlags().Bool("reflection", true, "enable gRPC reflection")
+	rootCmd.PersistentFlags().Bool("reflection", false, "enable gRPC reflection")
 
 	// LLM flags
 	rootCmd.PersistentFlags().String("llm-provider", "anthropic", "LLM provider (anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway)")
 	rootCmd.PersistentFlags().String("anthropic-key", "", "Anthropic API key (or use keyring/env)")
 	rootCmd.PersistentFlags().String("anthropic-model", "claude-sonnet-4-5-20250929", "Anthropic model")
-	rootCmd.PersistentFlags().Float64("temperature", 1.0, "LLM temperature")
+	rootCmd.PersistentFlags().Float64("temperature", 0, "LLM temperature (0 = the model's default; Bedrock then sends no temperature)")
 	rootCmd.PersistentFlags().Int("max-tokens", 4096, "Maximum tokens per request")
 
 	// Database flags
@@ -100,8 +100,9 @@ Support:
 			"(shell_execute, workspace, tool_search, graph_memory, task_board). "+
 			"Applies to ALL agents including weaver, so a weaver agent run with this flag will not "+
 			"have shell access to LOOM_DATA_DIR/examples/reference. "+
-			"Lazy/progressive tools (recall, skill required_tools) "+
-			"still fire when their own conditions trigger. "+
+			"The retrieval tools registered at construction (query_tool_result, recall) "+
+			"are not suppressed by this flag (tools.none suppresses them), and "+
+			"progressive tools (skill required_tools) still fire when their own conditions trigger. "+
 			"Opt-in only — defaults to false.")
 
 	// Bind flags to viper

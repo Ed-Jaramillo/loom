@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
@@ -129,6 +130,10 @@ type Config struct {
 	// Per-agent metadata["patterns_dir"] overrides this; agents fall back to
 	// $LOOM_DATA_DIR/patterns when both are empty.
 	PatternsDir string `mapstructure:"patterns_dir"`
+
+	// Sentinel configures the trace-debugging meta-agent's Phoenix access
+	// (REST client and the ask_phoenix_assistant tool).
+	Sentinel SentinelConfig `mapstructure:"sentinel"`
 }
 
 // DecisionServerConfig is the operator's decider endpoint. The endpoint
@@ -264,6 +269,8 @@ type TUIConfig struct {
 	Theme string `mapstructure:"theme"`
 }
 
+const defaultServerHost = "127.0.0.1"
+
 // ServerConfig holds server-specific configuration.
 type ServerConfig struct {
 	Port              int    `mapstructure:"port"`
@@ -305,14 +312,10 @@ type SupabaseAuthConfig struct {
 
 // CORSServerConfig holds CORS configuration for HTTP endpoints.
 //
-// SECURITY WARNING: The default configuration uses wildcard origins (["*"]) which is
-// ONLY appropriate for development environments or purely public APIs. For production:
-//   - Set allowed_origins to specific domains: ["https://yourdomain.com"]
-//   - NEVER use ["*"] with allow_credentials: true (browser will reject it)
-//   - Consider using environment-based configuration
+// Browser access from a different origin requires an explicit allowlist.
 type CORSServerConfig struct {
-	Enabled          bool     `mapstructure:"enabled"`           // Enable CORS (default: true)
-	AllowedOrigins   []string `mapstructure:"allowed_origins"`   // Allowed origins (default: ["*"] - INSECURE for production!)
+	Enabled          bool     `mapstructure:"enabled"`           // Enable CORS (default: false)
+	AllowedOrigins   []string `mapstructure:"allowed_origins"`   // Explicitly allowed browser origins
 	AllowedMethods   []string `mapstructure:"allowed_methods"`   // Allowed HTTP methods (default: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
 	AllowedHeaders   []string `mapstructure:"allowed_headers"`   // Allowed headers (default: ["*"])
 	ExposedHeaders   []string `mapstructure:"exposed_headers"`   // Exposed headers (default: ["Content-Length", "Content-Type"])
@@ -344,6 +347,9 @@ type ManualTLSConfig struct {
 	KeyFile           string `mapstructure:"key_file"`            // Path to private key file
 	CAFile            string `mapstructure:"ca_file"`             // Path to CA certificate (optional, for mTLS)
 	RequireClientCert bool   `mapstructure:"require_client_cert"` // Require client certificates (mTLS)
+	// Separate credentials for the HTTP gateway when it dials our gRPC listener.
+	GatewayClientCertFile string `mapstructure:"gateway_client_cert_file"`
+	GatewayClientKeyFile  string `mapstructure:"gateway_client_key_file"`
 }
 
 // LetsEncryptConfig holds Let's Encrypt configuration.
@@ -374,8 +380,11 @@ type ProviderPoolEntry struct {
 
 // LLMConfig holds LLM provider configuration.
 type LLMConfig struct {
-	Provider string `mapstructure:"provider"` // anthropic, bedrock, ollama
-	Model    string `mapstructure:"model"`    // Deprecated: use provider-specific model fields
+	// ChatGPT uses a local OAuth profile, independent of OpenAI API credentials.
+	ChatGPTProfile string `mapstructure:"chatgpt_profile"`
+	ChatGPTModel   string `mapstructure:"chatgpt_model"`
+	Provider       string `mapstructure:"provider"` // anthropic, bedrock, ollama
+	Model          string `mapstructure:"model"`    // Deprecated: use provider-specific model fields
 
 	// Anthropic-specific
 	AnthropicAPIKey string `mapstructure:"anthropic_api_key"` // From CLI/env/keyring only
@@ -705,6 +714,11 @@ type ObservabilityConfig struct {
 	OTLPHeaders      map[string]string `mapstructure:"otlp_headers"`       // e.g. Authorization: Bearer <key>
 	OTLPInsecure     bool              `mapstructure:"otlp_insecure"`      // Use plaintext HTTP (local dev only)
 	OTLPIncludeSpans []string          `mapstructure:"otlp_include_spans"` // Span name prefixes to export; empty = all
+
+	// PreviewMaxChars bounds each text preview recorded on spans (prompts,
+	// completions, LLM input messages, tool arguments and results), in runes.
+	// Zero means observability.DefaultPreviewMaxChars (32768).
+	PreviewMaxChars int `mapstructure:"preview_max_chars"`
 }
 
 // LoggingConfig holds logging configuration.
@@ -953,6 +967,82 @@ type ToolPermissionsConfig struct {
 	TimeoutSeconds int `mapstructure:"timeout_seconds"`
 }
 
+// SentinelConfig holds Sentinel (trace-debugging meta-agent) settings.
+// Only the Phoenix access block is implemented; detectors and incidents are
+// planned.
+type SentinelConfig struct {
+	// Phoenix is the Go-side Phoenix REST access, shared by the
+	// ask_phoenix_assistant tool and future fixture export.
+	Phoenix SentinelPhoenixConfig `mapstructure:"phoenix"`
+}
+
+// SentinelPhoenixConfig configures the narrow Phoenix REST client.
+type SentinelPhoenixConfig struct {
+	// BaseURL is the Phoenix origin, e.g. "http://10.27.87.243:6006".
+	BaseURL string `mapstructure:"base_url"`
+
+	// Project is the default Phoenix project traces are looked up in.
+	Project string `mapstructure:"project"`
+
+	// APIKeyEnv names the environment variable holding the Phoenix API key.
+	// The key itself is never written to config. Default: PHOENIX_API_KEY.
+	APIKeyEnv string `mapstructure:"api_key_env"`
+
+	// RequestTimeout bounds one non-streaming request (e.g. "15s").
+	RequestTimeout string `mapstructure:"request_timeout"`
+
+	// MaxPages bounds how many pages a listing follows.
+	MaxPages int `mapstructure:"max_pages"`
+
+	// MaxResponseBytes bounds one response body.
+	MaxResponseBytes int64 `mapstructure:"max_response_bytes"`
+
+	// ReadMaxValueChars bounds each attribute value phoenix_list_spans returns
+	// to the model. Zero means phoenixread.DefaultMaxValueChars.
+	ReadMaxValueChars int `mapstructure:"read_max_value_chars"`
+
+	// Assistant configures the ask_phoenix_assistant tool.
+	Assistant SentinelAssistantConfig `mapstructure:"assistant"`
+}
+
+// SentinelAssistantConfig configures ask_phoenix_assistant, which drives
+// Phoenix's assistant (PXI) headlessly through /v1/agent_sessions.
+type SentinelAssistantConfig struct {
+	// Enabled registers the tool for agents that list it in tools.builtin.
+	Enabled bool `mapstructure:"enabled"`
+
+	// Model is the model PXI runs on. Phoenix resolves the provider
+	// credentials on its side (Settings -> AI Providers).
+	Model SentinelAssistantModelConfig `mapstructure:"model"`
+
+	// ApproveTools lists PXI tool names allowed to run when PXI asks for
+	// approval. Everything else is denied. Keep it to read-only tools.
+	ApproveTools []string `mapstructure:"approve_tools"`
+
+	// Timeout bounds one tool call end to end (e.g. "120s").
+	Timeout string `mapstructure:"timeout"`
+
+	// MaxApprovalRounds bounds approval continuations per call.
+	MaxApprovalRounds int `mapstructure:"max_approval_rounds"`
+
+	// RecordLocalTraces asks Phoenix to record PXI's own turns as traces in
+	// its assistant project so PXI's model spend can be read back.
+	RecordLocalTraces bool `mapstructure:"record_local_traces"`
+}
+
+// SentinelAssistantModelConfig mirrors Phoenix's AgentModelSelection.
+type SentinelAssistantModelConfig struct {
+	// ProviderType is "builtin" or "custom".
+	ProviderType string `mapstructure:"provider_type"`
+	// Provider is a Phoenix ModelProvider enum value such as ANTHROPIC,
+	// OPENAI, AWS or GOOGLE (builtin only).
+	Provider string `mapstructure:"provider"`
+	// ProviderID is the stored custom provider record (custom only).
+	ProviderID string `mapstructure:"provider_id"`
+	// ModelName is the model identifier Phoenix passes to the provider.
+	ModelName string `mapstructure:"model_name"`
+}
+
 // WebSearchConfig holds web search API keys.
 type WebSearchConfig struct {
 	// BraveAPIKey for Brave Search API (from CLI/env/keyring only)
@@ -1040,7 +1130,9 @@ type SchedulerConfig struct {
 	// Default: $LOOM_DATA_DIR/workflows/
 	WorkflowDir string `mapstructure:"workflow_dir"`
 
-	// DBPath is the path to the scheduler SQLite database
+	// DBPath is the path to the scheduler SQLite database. On a single-database
+	// install (SQLite backend, not encrypted) schedules live in loom.db and an
+	// existing file here is folded into it at startup.
 	// Default: $LOOM_DATA_DIR/scheduler.db
 	DBPath string `mapstructure:"db_path"`
 
@@ -1386,8 +1478,8 @@ func malformedMapEnvVars(err error) []string {
 func setDefaults() {
 	// Server defaults
 	viper.SetDefault("server.port", 60051)
-	viper.SetDefault("server.host", "0.0.0.0")
-	viper.SetDefault("server.enable_reflection", true)
+	viper.SetDefault("server.host", defaultServerHost)
+	viper.SetDefault("server.enable_reflection", false)
 	viper.SetDefault("server.insecure_admin", false)
 	viper.SetDefault("server.allow_time_override", false)
 	viper.SetDefault("server.allow_assistant_override", false)
@@ -1403,11 +1495,9 @@ func setDefaults() {
 	viper.SetDefault("server.clarification.rpc_timeout_seconds", 5)
 	viper.SetDefault("server.clarification.channel_send_timeout_ms", 100)
 
-	// CORS defaults (permissive for development, MUST be configured for production)
-	// SECURITY WARNING: Defaults to wildcard origins for best DX - change in production!
-	// Set LOOM_CORS_ORIGINS env var or server.cors.allowed_origins in config for production.
-	viper.SetDefault("server.cors.enabled", true)
-	viper.SetDefault("server.cors.allowed_origins", []string{"*"}) // INSECURE for production!
+	// A browser on the same machine can reach a loopback server.
+	viper.SetDefault("server.cors.enabled", false)
+	viper.SetDefault("server.cors.allowed_origins", []string{})
 	viper.SetDefault("server.cors.allowed_methods", []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"})
 	viper.SetDefault("server.cors.allowed_headers", []string{"*"})
 	viper.SetDefault("server.cors.exposed_headers", []string{"Content-Length", "Content-Type"})
@@ -1448,7 +1538,9 @@ func setDefaults() {
 	viper.SetDefault("llm.mistral_model", "mistral-large-latest")
 	viper.SetDefault("llm.gemini_model", "gemini-3-flash-preview")
 	viper.SetDefault("llm.huggingface_model", "meta-llama/Meta-Llama-3.1-70B-Instruct")
-	viper.SetDefault("llm.temperature", 1.0)
+	// 0 = not configured: each provider applies its own default, and Bedrock
+	// leaves the field out of the request (some models reject it).
+	viper.SetDefault("llm.temperature", 0)
 	viper.SetDefault("llm.max_tokens", 4096)
 	viper.SetDefault("llm.timeout_seconds", 0)
 	viper.SetDefault("llm.concurrency_limit", 2)
@@ -1462,6 +1554,8 @@ func setDefaults() {
 	viper.SetDefault("llm.bedrock_secret_access_key", "")
 	viper.SetDefault("llm.bedrock_session_token", "")
 	viper.SetDefault("llm.bedrock_bearer_token", "")
+	viper.SetDefault("llm.chatgpt_profile", "default")
+	viper.SetDefault("llm.chatgpt_model", "")
 	viper.SetDefault("llm.openai_api_key", "")
 	viper.SetDefault("llm.azure_openai_api_key", "")
 	viper.SetDefault("llm.azure_openai_entra_token", "")
@@ -1549,6 +1643,20 @@ func setDefaults() {
 	viper.SetDefault("tools.minimal", false)
 	viper.SetDefault("tools.none", false)
 	setLuaDefaults()
+
+	// Sentinel defaults. Only Phoenix access is implemented; the tool is off
+	// until sentinel.phoenix.assistant.enabled is set.
+	viper.SetDefault("sentinel.phoenix.project", "default")
+	viper.SetDefault("sentinel.phoenix.api_key_env", "PHOENIX_API_KEY")
+	viper.SetDefault("sentinel.phoenix.request_timeout", "15s")
+	viper.SetDefault("sentinel.phoenix.max_pages", 20)
+	viper.SetDefault("sentinel.phoenix.max_response_bytes", 8<<20)
+	viper.SetDefault("sentinel.phoenix.assistant.enabled", false)
+	viper.SetDefault("sentinel.phoenix.assistant.model.provider_type", "builtin")
+	viper.SetDefault("sentinel.phoenix.assistant.model.provider", "ANTHROPIC")
+	viper.SetDefault("sentinel.phoenix.assistant.timeout", "120s")
+	viper.SetDefault("sentinel.phoenix.assistant.max_approval_rounds", 4)
+	viper.SetDefault("sentinel.phoenix.assistant.record_local_traces", true)
 	// Check LOOM_YOLO environment variable
 	if os.Getenv("LOOM_YOLO") == "true" || os.Getenv("LOOM_YOLO") == "1" {
 		viper.Set("tools.permissions.yolo", true)
@@ -1808,9 +1916,21 @@ func GetSecretMappings() []SecretMapping {
 	}
 }
 
-// validateAuth checks the endpoint authentication configuration when enabled.
+// bindHost keeps an empty configuration local. Passing an empty string to
+// net.Listen would silently bind every interface.
+func (s *ServerConfig) bindHost() string {
+	if s.Host == "" {
+		return defaultServerHost
+	}
+	return s.Host
+}
+
+// validateAuth checks the configuration of both listeners.
 func (c *Config) validateAuth() error {
 	a := c.Server.Auth
+	if !isLoopbackHost(c.Server.bindHost()) && (!a.Enabled || a.Mode != "required") {
+		return fmt.Errorf("non-loopback server.host %q requires server.auth.enabled=true, server.auth.mode=required and TLS. Use 127.0.0.1 for local access", c.Server.Host)
+	}
 	if !a.Enabled {
 		return nil
 	}
@@ -1828,7 +1948,7 @@ func (c *Config) validateAuth() error {
 		return fmt.Errorf("server.auth requires issuer and audience: set server.auth.supabase.project_ref to derive them, or set them explicitly")
 	}
 	// Tokens must not traverse a non-loopback interface in plaintext.
-	if !c.Server.TLS.Enabled && !isLoopbackHost(c.Server.Host) {
+	if !c.Server.TLS.Enabled && !isLoopbackHost(c.Server.bindHost()) {
 		return fmt.Errorf("server.auth.enabled requires TLS when server.host is not loopback (got %q); "+
 			"set server.tls.enabled=true or bind server.host to 127.0.0.1", c.Server.Host)
 	}
@@ -1961,6 +2081,16 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if c.Server.TLS.Manual.RequireClientCert {
+		manual := c.Server.TLS.Manual
+		if !c.Server.TLS.Enabled || c.Server.TLS.Mode != "manual" || manual.CAFile == "" {
+			return fmt.Errorf("require_client_cert needs manual TLS with a client ca_file")
+		}
+		if c.Server.HTTPPort > 0 && (manual.GatewayClientCertFile == "" || manual.GatewayClientKeyFile == "") {
+			return fmt.Errorf("HTTP with required mTLS needs server.tls.manual.gateway_client_cert_file and gateway_client_key_file, or set server.http_port=0")
+		}
+	}
+
 	if err := c.validateShellExecute(); err != nil {
 		return err
 	}
@@ -2006,6 +2136,10 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("ollama model is required (set llm.ollama_model in config)")
 		}
 
+	case "chatgpt":
+		if c.LLM.ChatGPTModel == "" {
+			return fmt.Errorf("chatgpt_model is required; run loom chatgpt models after loom chatgpt login")
+		}
 	case "openai":
 		if c.LLM.OpenAIAPIKey == "" {
 			return fmt.Errorf("openai API key is required (set via --openai-key, LOOM_LLM_OPENAI_API_KEY, or save to keyring with 'looms config set-key openai_api_key')")
@@ -2046,7 +2180,7 @@ func (c *Config) Validate() error {
 		}
 
 	default:
-		return fmt.Errorf("unsupported LLM provider: %s (must be anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, or vercel-ai-gateway)", c.LLM.Provider)
+		return fmt.Errorf("unsupported LLM provider: %s (must be anthropic, bedrock, bedrock-mantle, ollama, openai, chatgpt, azure-openai, mistral, gemini, huggingface, litellm, or vercel-ai-gateway)", c.LLM.Provider)
 	}
 
 	// Door admission knobs: a negative value is a configuration error, not a
@@ -2091,6 +2225,9 @@ func (c *Config) Validate() error {
 	}
 
 	// Validate observability config
+	if c.Observability.PreviewMaxChars < 0 {
+		return fmt.Errorf("observability.preview_max_chars must be >= 0")
+	}
 	if c.Observability.Enabled {
 		mode := c.Observability.Mode
 		if mode == "" {
@@ -2115,7 +2252,9 @@ func (c *Config) Validate() error {
 			if storageType == "" {
 				storageType = "memory" // Default to memory storage
 			}
-			if storageType == "sqlite" && c.Observability.SQLitePath == "" {
+			// On a single-database install eval runs go to loom.db and
+			// sqlite_path is not needed.
+			if storageType == "sqlite" && c.Observability.SQLitePath == "" && !c.singleDatabase() {
 				return fmt.Errorf("observability.sqlite_path is required when storage_type=sqlite")
 			}
 		case "service":
@@ -2138,6 +2277,64 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if err := c.Sentinel.Validate(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// Validate checks the Sentinel block. Phoenix fields are only required when
+// the assistant tool is enabled.
+func (s *SentinelConfig) Validate() error {
+	p := &s.Phoenix
+	if p.RequestTimeout != "" {
+		if _, err := time.ParseDuration(p.RequestTimeout); err != nil {
+			return fmt.Errorf("sentinel.phoenix.request_timeout: %w", err)
+		}
+	}
+	if p.MaxPages < 0 {
+		return fmt.Errorf("sentinel.phoenix.max_pages must be >= 0")
+	}
+	if p.MaxResponseBytes < 0 {
+		return fmt.Errorf("sentinel.phoenix.max_response_bytes must be >= 0")
+	}
+	if p.ReadMaxValueChars < 0 {
+		return fmt.Errorf("sentinel.phoenix.read_max_value_chars must be >= 0")
+	}
+	a := &p.Assistant
+	if a.Timeout != "" {
+		if _, err := time.ParseDuration(a.Timeout); err != nil {
+			return fmt.Errorf("sentinel.phoenix.assistant.timeout: %w", err)
+		}
+	}
+	if a.MaxApprovalRounds < 0 {
+		return fmt.Errorf("sentinel.phoenix.assistant.max_approval_rounds must be >= 0")
+	}
+	if !a.Enabled {
+		return nil
+	}
+	if p.BaseURL == "" {
+		return fmt.Errorf("sentinel.phoenix.base_url is required when sentinel.phoenix.assistant.enabled is true")
+	}
+	if p.Project == "" {
+		return fmt.Errorf("sentinel.phoenix.project is required when sentinel.phoenix.assistant.enabled is true")
+	}
+	if p.APIKeyEnv == "" {
+		return fmt.Errorf("sentinel.phoenix.api_key_env is required when sentinel.phoenix.assistant.enabled is true")
+	}
+	switch a.Model.ProviderType {
+	case "builtin":
+		if a.Model.Provider == "" || a.Model.ModelName == "" {
+			return fmt.Errorf("sentinel.phoenix.assistant.model needs provider and model_name for provider_type builtin")
+		}
+	case "custom":
+		if a.Model.ProviderID == "" || a.Model.ModelName == "" {
+			return fmt.Errorf("sentinel.phoenix.assistant.model needs provider_id and model_name for provider_type custom")
+		}
+	default:
+		return fmt.Errorf("sentinel.phoenix.assistant.model.provider_type must be builtin or custom (got: %q)", a.Model.ProviderType)
+	}
 	return nil
 }
 
@@ -2227,14 +2424,14 @@ func GenerateExampleConfig() string {
 
 server:
   port: 60051
-  host: 0.0.0.0
-  enable_reflection: true
+  host: 127.0.0.1
+  enable_reflection: false
   # insecure_admin: false  # Set to true to allow admin endpoints without LOOM_ADMIN_TOKEN (NOT recommended for production)
   # allow_time_override: false  # Set to true to honor WeaveRequest.occurred_at (replayed/imported conversations only)
   # allow_assistant_override: false  # Set to true to honor WeaveRequest.replay_assistant_message (generation-free conversation replay only)
 
 llm:
-  # Provider options: anthropic, bedrock, bedrock-mantle, ollama, openai, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway
+  # Provider options: anthropic, bedrock, bedrock-mantle, ollama, openai, chatgpt, azure-openai, mistral, gemini, huggingface, litellm, vercel-ai-gateway
   provider: anthropic
 
   # Anthropic configuration
@@ -2301,7 +2498,8 @@ llm:
   # litellm_api_key: set via keyring (looms config set-key litellm_api_key)
 
   # Common generation parameters (apply to all providers)
-  temperature: 1.0
+  # temperature: omit to use each model's default. Some Bedrock models
+  # (OpenAI's) reject the field, and Loom leaves it out when unset.
   max_tokens: 4096
   timeout_seconds: 60
 
