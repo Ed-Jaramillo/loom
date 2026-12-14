@@ -217,7 +217,7 @@ func TestWovenWorkflow_RegistryWorkersKeepExactLookup(t *testing.T) {
 	}
 }
 
-func TestWovenWorkflow_YAMLOnlyStillReturnsNoSubAgents(t *testing.T) {
+func TestWovenWorkflow_YAMLOnlyStartsWithoutError(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -251,14 +251,15 @@ spec:
 		"yaml-only-policy": coordinator, "helper": helper,
 	}, registry)
 
-	// Same behavior as main: the coordinator subscribes and the YAML worker
-	// starts, and the call still reports that no registry sub-agents exist.
+	// The coordinator subscribes and the YAML worker starts. Since #607 a
+	// workflow whose workers are only declared in its YAML is not an error,
+	// and the coordinator gets its notification handler too.
 	err = srv.spawnWorkflowSubAgents(context.Background(), coordinator, "yaml-only-policy", GenerateSessionID())
-	require.ErrorContains(t, err, "no sub-agents found")
+	require.NoError(t, err)
 	srv.workflowSubAgentsMu.RLock()
 	activeCount := len(srv.workflowSubAgents)
 	srv.workflowSubAgentsMu.RUnlock()
-	assert.Equal(t, 1, activeCount, "the YAML worker must start, as on main")
+	assert.Equal(t, 2, activeCount, "the YAML worker and the coordinator handler must start")
 	assert.Len(t, srv.messageBus.GetSubscriptionsByAgent("yaml-only-policy"), 1,
 		"the coordinator must subscribe to its workflow topic, as on main")
 	_, registered := srv.messageQueue.GetNotificationChannel("yaml-only-policy:worker")

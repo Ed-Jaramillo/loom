@@ -2149,6 +2149,13 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 		})
 	}
 
+	// A workflow whose workers are all declared in its YAML is not an error
+	// (#607). Checked before any side effect, so a rejected workflow leaves no
+	// subscription, worker or notification handler behind.
+	if len(subAgentIDs) == 0 && len(yamlSubAgentSpecs) == 0 {
+		return fmt.Errorf("no sub-agents found for workflow '%s'", workflowName)
+	}
+
 	// Now that all participants are validated, perform workflow topic subscription and YAML spawning
 	if workflowTopic != "" {
 		s.logger.Info("Auto-subscribing coordinator to workflow topic",
@@ -2187,13 +2194,6 @@ func (s *MultiAgentServer) spawnWorkflowSubAgents(ctx context.Context, coordinat
 					zap.Error(err))
 			}
 		}
-	}
-
-	// Keep main's order: the coordinator subscription and YAML workers above
-	// are side effects a YAML-only workflow relies on, so this guard runs
-	// after them. All participants were validated before any side effect.
-	if len(subAgentIDs) == 0 {
-		return fmt.Errorf("no sub-agents found for workflow '%s'", workflowName)
 	}
 
 	s.logger.Info("Found workflow sub-agents",
