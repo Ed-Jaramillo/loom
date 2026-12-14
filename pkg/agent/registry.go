@@ -1831,10 +1831,10 @@ func (r *Registry) createLLMProvider(config *loomv1.LLMConfig) (LLMProvider, err
 		if region == "" {
 			region = "us-west-2"
 		}
+		// No AWS_PROFILE: leave Profile empty so the AWS default credential
+		// chain applies (env keys, SSO, IAM role). Forcing "default" fails on
+		// hosts without ~/.aws/config, even when other credentials exist.
 		profile := os.Getenv("AWS_PROFILE")
-		if profile == "" {
-			profile = "default"
-		}
 		return bedrock.NewClientForModel(bedrock.Config{
 			Region:            region,
 			Profile:           profile,

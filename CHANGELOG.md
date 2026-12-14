@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Return an explicit error when the agent judge is unavailable and omit its fabricated score from evaluation results.
 
 
+#### Registry per-agent providers use the host's credentials in `looms workflow` too
+- **`looms workflow` built an agent that names its own provider from environment variables only.** `looms serve` already passes `RegistryConfig.LLMProviderBuilder` (#668); `looms workflow` now passes the same builder (`workflowRegistryConfig`), so such an agent gets the looms.yaml, keyring and environment credentials and endpoints it gets under `looms serve`.
+- **The environment-only Bedrock fallback no longer forces `AWS_PROFILE=default`.** With no `AWS_PROFILE` the profile is left empty and the AWS default credential chain applies (environment keys, SSO, IAM role); forcing `default` failed on hosts without `~/.aws/config`. Residual of `fix/registry-provider-credentials`, re-implemented on `LLMProviderBuilder`.
+
 #### `web_search`: the advertised default is a provider that can run
 - **`web_search` advertised Tavily as its default even when `TAVILY_API_KEY` was not set.** The schema default, the description and the execution default were all a fixed `tavily`, so an agent planned around Tavily and only learned on each call that it failed with `MISSING_API_KEY`. The default is now the first provider with a configured key (tavily, brave, serpapi), falling back to duckduckgo. It is evaluated per call, so keys that `looms serve` exports to the environment at startup are picked up.
 - **The tool description carries a provider status line.** It names the default, the configured providers, the ones with no key, and that duckduckgo returns instant answers only. A description loaded from the prompt registry gets the same line appended. No key value is ever included.

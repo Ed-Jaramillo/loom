@@ -18,7 +18,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 )
 
@@ -39,10 +42,24 @@ func TestWorkflowRegistryConfig_CarriesTheServersMaxTokens(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := workflowRegistryConfig(agent.RegistryConfig{ConfigDir: "/agents", DBPath: "/db"}, tt.cfg)
+			got := workflowRegistryConfig(agent.RegistryConfig{ConfigDir: "/agents", DBPath: "/db"}, tt.cfg, zap.NewNop())
 			assert.Equal(t, tt.want, got.MaxTokens, "the registry does not carry the server's llm.max_tokens")
 			assert.Equal(t, "/agents", got.ConfigDir, "ConfigDir changed")
 			assert.Equal(t, "/db", got.DBPath, "DBPath changed")
+			assert.Equal(t, tt.cfg != nil, got.LLMProviderBuilder != nil,
+				"per-agent providers must use the server's credentials, as in looms serve")
 		})
 	}
+}
+
+// The provider builder `looms workflow` gives its registry builds from the
+// server config (here a looms.yaml Ollama endpoint), not from environment
+// variables alone.
+func TestWorkflowRegistryConfig_ProviderBuilderUsesServerConfig(t *testing.T) {
+	cfg := &Config{LLM: LLMConfig{OllamaEndpoint: "http://127.0.0.1:1"}}
+	rc := workflowRegistryConfig(agent.RegistryConfig{}, cfg, zap.NewNop())
+	require.NotNil(t, rc.LLMProviderBuilder)
+	p, err := rc.LLMProviderBuilder(&loomv1.LLMConfig{Provider: "ollama", Model: "llama3"})
+	require.NoError(t, err)
+	assert.Equal(t, "llama3", p.Model())
 }

@@ -1040,11 +1040,19 @@ func newWorkflowRuntime() (*workflowRuntime, error) {
 // workflowRegistryConfig is rc with the server-level settings of cfg that
 // `looms serve` also gives its registry: MaxTokens, the server's
 // llm.max_tokens, which an agent with no max_tokens of its own sends and
-// reserves (agent.WithServerMaxTokens). startOrchestrator calls it, so a
-// workflow agent's step check reserves what its client sends.
-func workflowRegistryConfig(rc agent.RegistryConfig, cfg *Config) agent.RegistryConfig {
+// reserves (agent.WithServerMaxTokens), and LLMProviderBuilder, so an agent
+// that names its own provider is built with the same credentials and
+// endpoints as in `looms serve` (looms.yaml, keyring, then environment)
+// instead of the registry's environment-only fallback. startOrchestrator
+// calls it, so a workflow agent's step check reserves what its client sends.
+func workflowRegistryConfig(rc agent.RegistryConfig, cfg *Config, logger *zap.Logger) agent.RegistryConfig {
 	if cfg != nil {
 		rc.MaxTokens = cfg.LLM.MaxTokens
+		if rc.LLMProviderBuilder == nil {
+			rc.LLMProviderBuilder = func(c *loomv1.LLMConfig) (agent.LLMProvider, error) {
+				return createLLMProviderFromProtoConfig(c, runtimeAgentLLMConfig(cfg), logger)
+			}
+		}
 	}
 	return rc
 }
@@ -1098,7 +1106,7 @@ func (rt *workflowRuntime) startOrchestrator(pattern *loomv1.WorkflowPattern, pr
 		Logger:       logger,
 		Tracer:       tracer,
 		SessionStore: sessionStore,
-	}, config))
+	}, config, logger))
 	if err != nil {
 		return fmt.Errorf("failed to create agent registry: %w", err)
 	}
