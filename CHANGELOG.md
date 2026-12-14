@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Loop-Configuration Fingerprint on Conversation Spans
+- Root conversation spans now carry `config.loop_fingerprint` — `v1:<sha256>` over the explicit loop-shape field list (max_turns, max_tool_executions, max_iterations, output-token CB threshold, context/output token budgets, self-healing, retry policy) — plus individual `config.*` attributes (`max_iterations`, `max_context_tokens`, `self_healing`, `retry_max_attempts`, `output_token_cb_threshold`)
+- Model/provider are excluded by design (separate `llm.*` attributes); attribution = model + loop fingerprint together
+- Zero downstream wiring: flows to OTLP as `loom.config.*` and into `EvalRun.ConfigurationJSON`, making eval runs attributable to a specific loop configuration
+- Versioning policy: any field-list change bumps the `v1:` prefix; fingerprints across versions are never comparable
+
 #### OTLP credential redaction and bounded preview helpers (#643)
 - When enabled by `PrivacyConfig`, OTLP export drops recognized credential keys and redacts matching credential and PII patterns in span and event attributes, supported nested values, and the status message. Uninspectable values, including potentially serialized nonempty byte slices and arrays, are omitted and reported; allowed and resource attributes bypass the pass. Hawk shares the credential-key rule but has different nested-value coverage.
 - `RedactPreview` and `RedactPreviewWhole` redact a 4,096-rune window before retaining up to 200 redacted runes, plus an ellipsis if the redacted window is longer. Redaction uses at most eight passes and fails closed if the eighth changes the text. `pkg/agent` (`message.preview`, `response.preview`, `recall.query`) and `pkg/llm` (`message.preview`, `response.preview`, and the `llm.thinking` event `content`) now call `RedactPreview` so values crossing the 200-rune cut do not leak fragments and `llm.thinking` is bounded (`llm.thinking.length` keeps the full byte length). The `turn.llm_response` event (`response_preview`, `thinking`) now redacts before it truncates, through `RedactWindow`, the redaction step of `RedactPreview` for a producer that keeps its own limit; its 500- and 2,000-byte limits and `...` marker are unchanged. Like the other record-time previews, this follows the privacy settings of the tracer that made the span (#721). `query.preview` (`pkg/fabric`) and the workflow prompt attributes (`pkg/orchestration`) still truncate before export.
