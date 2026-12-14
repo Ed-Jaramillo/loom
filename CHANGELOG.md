@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Maker/Checker Verification (verifier template, pipeline example, guide)
+- `verifier` agent template (`examples/reference/agent-templates/verifier.yaml`): pure checker (no tools, temperature 0.1) returning a strict verdict JSON `{passed, critique, violations[]}`; parameterized by artifact description and verification criteria
+- `maker-checker-pipeline` example workflow: checker stage's verdict enforced deterministically via stage `output_schema` + `retry_policy`
+- `docs/guides/maker-checker.md`: pipeline (gating) vs ephemeral-spawn (advisory) variants, verdict-handling rules, known limitations
+- The ephemeral-spawn variant uses main's spawn semantics: `initial_message` runs as the checker's task and its verdict is the spawn result. (The branch's topic-delivery change to `spawn_agent.go` was not merged; main already delivers `initial_message` by a direct `Chat`.)
+
 #### Pattern Effectiveness Recording Re-wired (load_pattern era)
 - `load_pattern` now records which patterns a conversation loaded (canonical pattern name, per session, deduplicated); at the end of each Chat every loaded pattern is attributed the **whole-conversation outcome** via `RecordPatternUsage` — success (Chat error, and forward-compatibly output-verification failure / cost-limit trip), conversation cost, latency, and live provider/model (fixes the historical hardcoded provider/model defect)
 - Gated by `behavior.patterns.enable_tracking` (default true); no-op without a wired tracker
