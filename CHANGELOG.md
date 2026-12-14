@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Pattern Effectiveness Recording Re-wired (load_pattern era)
+- `load_pattern` now records which patterns a conversation loaded (canonical pattern name, per session, deduplicated); at the end of each Chat every loaded pattern is attributed the **whole-conversation outcome** via `RecordPatternUsage` — success (Chat error, and forward-compatibly output-verification failure / cost-limit trip), conversation cost, latency, and live provider/model (fixes the historical hardcoded provider/model defect)
+- Gated by `behavior.patterns.enable_tracking` (default true); no-op without a wired tracker
+- New span event `pattern.effectiveness_recorded {patterns, success, cost_usd}` on the conversation root span
+- Documented semantics: per-Chat attribution windows (drain-on-read); multi-pattern conversations attribute full cost to each pattern (summing double-counts); same-session concurrent Chats attribute best-effort
+
 #### Loop-Configuration Fingerprint on Conversation Spans
 - Root conversation spans now carry `config.loop_fingerprint` — `v1:<sha256>` over the explicit loop-shape field list (max_turns, max_tool_executions, max_iterations, output-token CB threshold, context/output token budgets, self-healing, retry policy) — plus individual `config.*` attributes (`max_iterations`, `max_context_tokens`, `self_healing`, `retry_max_attempts`, `output_token_cb_threshold`)
 - Model/provider are excluded by design (separate `llm.*` attributes); attribution = model + loop fingerprint together
