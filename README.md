@@ -46,6 +46,26 @@ Weaver: Analyzing requirements... selecting patterns... activating agent.
 - **Swagger UI**: `localhost:5006/swagger-ui`
 - **MCP Apps**: `localhost:5006/apps/`
 
+**Windows startup troubleshooting:** If the gRPC listener fails with WSAEACCES
+(10013), the configured TCP port may be excluded by Windows or held by another
+process. Check the exclusions and active sockets in PowerShell:
+
+```powershell
+netsh interface ipv4 show excludedportrange protocol=tcp
+netstat -ano
+```
+
+For IPv6 listeners, use `ipv6` instead of `ipv4`. If the gRPC port is unavailable,
+choose an unused, non-excluded port (for example, 46051 if available):
+
+```powershell
+looms serve --host 127.0.0.1 --port 46051 --http-port 5006
+```
+
+The HTTP gateway stays on port 5006; update clients that connect directly to
+gRPC to use the new port. To persist the change, set `server.port` in
+`looms.yaml`. Do not remove system port exclusions just to start Loom.
+
 ---
 
 ## How It Works
