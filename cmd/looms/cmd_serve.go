@@ -4185,7 +4185,10 @@ func runServe(cmd *cobra.Command, args []string) {
 	addr := net.JoinHostPort(host, strconv.Itoa(config.Server.Port))
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
-		logger.Fatal("Failed to listen", zap.String("address", addr), zap.Error(err))
+		logger.Fatal("Failed to listen",
+			zap.String("address", addr),
+			zap.String("hint", grpcListenHint(err)),
+			zap.Error(err))
 	}
 
 	// Print animated logo
