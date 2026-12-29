@@ -11343,6 +11343,10 @@
         "totalDurationMsRecorded": {
           "type": "boolean",
           "description": "True when total_duration_ms was recorded, including zero. Older servers omit this flag."
+        },
+        "traceStoreId": {
+          "type": "string",
+          "description": "Opaque logical store ID when this copy was read from identified storage.\nEmpty for in-memory copies and stores without an identity."
         }
       },
       "description": "Trace contains execution trace for observability."

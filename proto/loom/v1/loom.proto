@@ -2248,6 +2248,10 @@ message Trace {
 
   // True when total_duration_ms was recorded, including zero. Older servers omit this flag.
   bool total_duration_ms_recorded = 7;
+
+  // Opaque logical store ID when this copy was read from identified storage.
+  // Empty for in-memory copies and stores without an identity.
+  string trace_store_id = 8;
 }
 
 // Span represents a trace span.

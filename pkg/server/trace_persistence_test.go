@@ -114,9 +114,27 @@ func TestTracePersistence_SurvivesMemoryAndKeepsOwners(t *testing.T) {
 	stats, err := svc.GetTraceStoreStats(alice, &loomv1.GetTraceStoreStatsRequest{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, stats.GetTotalTraces())
+	require.NotEmpty(t, stats.GetTraceStoreId())
+	assert.Equal(t, stats.GetTraceStoreId(), got.GetTraceStoreId())
 	ov, err := svc.GetTraceOverview(alice, &loomv1.GetTraceOverviewRequest{})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, ov.GetGroupTotal())
+}
+
+func TestTraceStoreIdentityDistinguishesNewSQLiteStores(t *testing.T) {
+	ctx := context.Background()
+	_, first := newPersistentTraceServer(t, false)
+	_, second := newPersistentTraceServer(t, false)
+
+	id, err := first.TraceStoreID(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, id)
+	repeated, err := first.TraceStoreID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, id, repeated)
+	other, err := second.TraceStoreID(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, id, other)
 }
 
 func TestTracePersistence_NotConfiguredKeepsMemoryBehaviour(t *testing.T) {

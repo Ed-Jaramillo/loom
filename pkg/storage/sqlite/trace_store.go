@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/teradata-labs/loom/internal/sqlitedriver"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/tracedb"
@@ -50,6 +51,26 @@ func NewTraceDBStore(db *sql.DB, tracer observability.Tracer) *TraceDBStore {
 		tracer = observability.NewNoOpTracer()
 	}
 	return &TraceDBStore{db: db, tracer: tracer, now: time.Now}
+}
+
+// TraceStoreID identifies the logical SQLite store independently of imported
+// desktop installation IDs. Restoring a database backup preserves its ID.
+func (s *TraceDBStore) TraceStoreID(ctx context.Context) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM installation WHERE key = ?", "trace_store_id").Scan(&id)
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
+		return id, err
+	}
+	created, err := uuid.NewRandom()
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO installation (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+		"trace_store_id", created.String()); err != nil {
+		return "", err
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT value FROM installation WHERE key = ?", "trace_store_id").Scan(&id)
+	return id, err
 }
 
 // Close closes the store's connection pool.

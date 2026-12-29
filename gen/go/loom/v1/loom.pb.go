@@ -6435,8 +6435,11 @@ type Trace struct {
 	TotalCost *CostInfo `protobuf:"bytes,6,opt,name=total_cost,json=totalCost,proto3" json:"total_cost,omitempty"`
 	// True when total_duration_ms was recorded, including zero. Older servers omit this flag.
 	TotalDurationMsRecorded bool `protobuf:"varint,7,opt,name=total_duration_ms_recorded,json=totalDurationMsRecorded,proto3" json:"total_duration_ms_recorded,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Opaque logical store ID when this copy was read from identified storage.
+	// Empty for in-memory copies and stores without an identity.
+	TraceStoreId  string `protobuf:"bytes,8,opt,name=trace_store_id,json=traceStoreId,proto3" json:"trace_store_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Trace) Reset() {
@@ -6516,6 +6519,13 @@ func (x *Trace) GetTotalDurationMsRecorded() bool {
 		return x.TotalDurationMsRecorded
 	}
 	return false
+}
+
+func (x *Trace) GetTraceStoreId() string {
+	if x != nil {
+		return x.TraceStoreId
+	}
+	return ""
 }
 
 // Span represents a trace span.
@@ -13077,7 +13087,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x05cause\x18\x02 \x01(\tR\x05cause\x12\x1a\n" +
 	"\bsolution\x18\x03 \x01(\tR\bsolution\",\n" +
 	"\x0fGetTraceRequest\x12\x19\n" +
-	"\btrace_id\x18\x01 \x01(\tR\atraceId\"\xa2\x02\n" +
+	"\btrace_id\x18\x01 \x01(\tR\atraceId\"\xc8\x02\n" +
 	"\x05Trace\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
@@ -13087,7 +13097,8 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x11total_duration_ms\x18\x05 \x01(\x03R\x0ftotalDurationMs\x120\n" +
 	"\n" +
 	"total_cost\x18\x06 \x01(\v2\x11.loom.v1.CostInfoR\ttotalCost\x12;\n" +
-	"\x1atotal_duration_ms_recorded\x18\a \x01(\bR\x17totalDurationMsRecorded\"\xd1\x03\n" +
+	"\x1atotal_duration_ms_recorded\x18\a \x01(\bR\x17totalDurationMsRecorded\x12$\n" +
+	"\x0etrace_store_id\x18\b \x01(\tR\ftraceStoreId\"\xd1\x03\n" +
 	"\x04Span\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1b\n" +
 	"\tparent_id\x18\x02 \x01(\tR\bparentId\x12\x12\n" +
