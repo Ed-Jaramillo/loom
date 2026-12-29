@@ -9977,8 +9977,10 @@ type MCPServerInfo struct {
 	// "explicitly 16 MiB". Reported whatever the transport, so a stdio server
 	// shows what its config says even though the bound does not apply there.
 	MaxResponseBytes int64 `protobuf:"varint,12,opt,name=max_response_bytes,json=maxResponseBytes,proto3" json:"max_response_bytes,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Protocol revision negotiated with this MCP server. Empty when disconnected.
+	ProtocolVersion string `protobuf:"bytes,13,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *MCPServerInfo) Reset() {
@@ -10093,6 +10095,13 @@ func (x *MCPServerInfo) GetMaxResponseBytes() int64 {
 		return x.MaxResponseBytes
 	}
 	return 0
+}
+
+func (x *MCPServerInfo) GetProtocolVersion() string {
+	if x != nil {
+		return x.ProtocolVersion
+	}
+	return ""
 }
 
 // ToolFilterConfig configures which tools to register from an MCP server.
@@ -13367,7 +13376,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"totalCount\"6\n" +
 	"\x13GetMCPServerRequest\x12\x1f\n" +
 	"\vserver_name\x18\x01 \x01(\tR\n" +
-	"serverName\"\xb4\x03\n" +
+	"serverName\"\xdf\x03\n" +
 	"\rMCPServerInfo\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\aenabled\x18\x02 \x01(\bR\aenabled\x12\x1c\n" +
@@ -13382,7 +13391,8 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	" \x01(\x03R\ruptimeSeconds\x12\x1d\n" +
 	"\n" +
 	"tool_count\x18\v \x01(\x05R\ttoolCount\x12,\n" +
-	"\x12max_response_bytes\x18\f \x01(\x03R\x10maxResponseBytes\x1a6\n" +
+	"\x12max_response_bytes\x18\f \x01(\x03R\x10maxResponseBytes\x12)\n" +
+	"\x10protocol_version\x18\r \x01(\tR\x0fprotocolVersion\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"X\n" +

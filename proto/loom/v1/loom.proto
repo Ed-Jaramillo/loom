@@ -2973,6 +2973,9 @@ message MCPServerInfo {
   // "explicitly 16 MiB". Reported whatever the transport, so a stdio server
   // shows what its config says even though the bound does not apply there.
   int64 max_response_bytes = 12;
+
+  // Protocol revision negotiated with this MCP server. Empty when disconnected.
+  string protocol_version = 13;
 }
 
 // ToolFilterConfig configures which tools to register from an MCP server.

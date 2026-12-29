@@ -64,6 +64,7 @@ func (s *MultiAgentServer) ListMCPServers(ctx context.Context, req *loomv1.ListM
 		// Get tool count if connected
 		if srv.Connected {
 			if client, err := s.mcpManager.GetClient(srv.Name); err == nil {
+				protoServers[i].ProtocolVersion = client.NegotiatedVersion()
 				if tools, err := client.ListTools(ctx); err == nil {
 					protoServers[i].ToolCount = types.SafeInt32(len(tools))
 				}
@@ -107,6 +108,7 @@ func (s *MultiAgentServer) GetMCPServer(ctx context.Context, req *loomv1.GetMCPS
 			// Get tool count if connected
 			if srv.Connected {
 				if client, err := s.mcpManager.GetClient(srv.Name); err == nil {
+					info.ProtocolVersion = client.NegotiatedVersion()
 					if tools, err := client.ListTools(ctx); err == nil {
 						info.ToolCount = types.SafeInt32(len(tools))
 					}
