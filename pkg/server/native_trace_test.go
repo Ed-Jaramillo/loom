@@ -143,6 +143,40 @@ func TestGetTrace_ReturnsTheWholeTurn(t *testing.T) {
 	}
 }
 
+func TestGetTraceJoinsPersistedTurnMessagesByID(t *testing.T) {
+	tracer := observability.NewSinkTracer(observability.NewMockTracer())
+	store, err := agent.NewSessionStore(filepath.Join(t.TempDir(), "sessions.db"), tracer)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ag := agent.NewAgent(&mockBackend{}, &twoCallToolLLM{}, agent.WithTracer(tracer),
+		agent.WithMemory(agent.NewMemoryWithStore(store)))
+	ag.RegisterTool(noopTestTool{})
+	srv := NewMultiAgentServer(map[string]*agent.Agent{"default": ag}, store)
+	srv.SetTracer(tracer)
+	ctx := context.Background()
+	reply, err := srv.Weave(ctx, &loomv1.WeaveRequest{Query: "run tool then answer", SessionId: "sess-message-provenance"})
+	require.NoError(t, err)
+	trace, err := srv.GetTrace(ctx, &loomv1.GetTraceRequest{TraceId: reply.GetTraceId()})
+	require.NoError(t, err)
+	history, err := srv.GetConversationHistory(ctx, &loomv1.GetConversationHistoryRequest{SessionId: reply.GetSessionId()})
+	require.NoError(t, err)
+	messages := history.GetMessages()
+	require.GreaterOrEqual(t, len(messages), 2)
+
+	var turn *loomv1.Span
+	for _, span := range trace.GetSpans() {
+		if span.GetAttributes()["loom.turn.request_message_id"] != "" {
+			require.Nil(t, turn, "one agent turn span records the message pair")
+			turn = span
+		}
+	}
+	require.NotNil(t, turn)
+	require.Equal(t, "user", messages[0].GetRole())
+	require.Equal(t, "assistant", messages[len(messages)-1].GetRole())
+	require.Equal(t, messages[0].GetId(), turn.GetAttributes()["loom.turn.request_message_id"])
+	require.Equal(t, messages[len(messages)-1].GetId(), turn.GetAttributes()["loom.turn.reply_message_id"])
+}
+
 // sprint renders an attribute value as GetTrace does.
 func sprint(v interface{}) string {
 	return convertSpanToProto(&observability.Span{Attributes: map[string]interface{}{"v": v}}).Attributes["v"]
