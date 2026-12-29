@@ -1,0 +1,18 @@
+{
+  "create-answer": {
+    "prompt": "Create a file named answer.txt containing exactly ready, with no trailing newline. Make no other changes.",
+    "initial": {},
+    "expected": {
+      "answer.txt": "ready"
+    }
+  },
+  "append-review": {
+    "prompt": "Append the line reviewed to notes.md. Preserve all existing bytes and add a newline after reviewed. Make no other changes.",
+    "initial": {
+      "notes.md": "original line one\noriginal line two\n"
+    },
+    "expected": {
+      "notes.md": "original line one\noriginal line two\nreviewed\n"
+    }
+  }
+}
