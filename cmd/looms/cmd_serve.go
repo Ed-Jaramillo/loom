@@ -3028,6 +3028,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// database (SQLite backend). Clients reach that data only through these.
 	if wsp, ok := storageBackend.(backend.WorkspaceStoreProvider); ok {
 		if ws := wsp.WorkspaceStore(); ws != nil {
+			if !config.Server.Auth.Enabled {
+				loomService.SetSingleTenantWorkspaceAdmission(ws)
+			}
 			workspaceService, notesService := server.NewWorkspaceServices(ws, logger.Named("workspace"))
 			loomv1.RegisterWorkspaceServiceServer(grpcServer, workspaceService)
 			loomv1.RegisterNotesServiceServer(grpcServer, notesService)
