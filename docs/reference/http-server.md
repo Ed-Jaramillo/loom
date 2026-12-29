@@ -38,6 +38,10 @@ Send one `Authorization: Bearer <token>` header. The generated gateway forwards
 it to gRPC. Direct handlers for both SSE streams, apps, Swagger UI and OpenAPI
 verify the same credential. With required auth, a missing or invalid token
 returns 401. The static `/health` probe is public at the application layer.
+When the human-request response endpoint has no operator authentication configured,
+it returns HTTP 503 with a `Loom-Error-Code: hitl_operator_not_configured`
+header. Clients can use the header to show the operator configuration hint.
+
 Human approval responses have a separate operator policy. See the
 [security model](security-model.md) for the limits of local mode.
 

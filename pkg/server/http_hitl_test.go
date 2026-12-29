@@ -51,9 +51,10 @@ func hitlHTTPCall(srv *HTTPServer, method, path, token, body string) *httptest.R
 func TestHITLHTTPRespondRequiresDedicatedAuth(t *testing.T) {
 	store := newHITLTestStore(t, "approval", time.Now().Add(time.Minute))
 	srv := &HTTPServer{hitlStore: store}
-	if got := hitlHTTPCall(srv, "POST", "/v1/human-requests/req-1:respond", "", `{"status":"approved"}`); got.Code != http.StatusServiceUnavailable {
-		t.Fatalf("disabled endpoint: got %d", got.Code)
-	}
+	disabled := hitlHTTPCall(srv, "POST", "/v1/human-requests/req-1:respond", "", `{"status":"approved"}`)
+	require.Equal(t, http.StatusServiceUnavailable, disabled.Code)
+	require.Equal(t, "hitl_operator_not_configured", disabled.Header().Get("Loom-Error-Code"))
+	require.Equal(t, "HITL HTTP responses are disabled\n", disabled.Body.String())
 	_ = srv.SetHumanRequestOperators(map[string]string{"alice": "short"})
 	if len(srv.hitlOperators) != 0 {
 		t.Fatal("short token should not enable endpoint")

@@ -678,6 +678,7 @@ func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if len(h.hitlOperators) == 0 && h.hitlAuth == nil {
+		w.Header().Set("Loom-Error-Code", "hitl_operator_not_configured")
 		http.Error(w, "HITL HTTP responses are disabled", http.StatusServiceUnavailable)
 		return
 	}
