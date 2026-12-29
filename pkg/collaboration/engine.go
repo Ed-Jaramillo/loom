@@ -94,6 +94,8 @@ func (e *Engine) Execute(ctx context.Context, pattern *loomv1.WorkflowPattern) (
 		return nil, fmt.Errorf("collaboration execution failed: %w", err)
 	}
 
+	observability.RecordWorkflowFinalOutput(span, result.GetMergedOutput())
+
 	// Calculate total duration
 	result.DurationMs = time.Since(startTime).Milliseconds()
 

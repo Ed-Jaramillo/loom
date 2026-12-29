@@ -48,3 +48,13 @@ func TruncatePreview(s string) string {
 	}
 	return string(runes[:limit]) + "…"
 }
+
+// RecordWorkflowFinalOutput records the output selected by the workflow
+// executor, separate from intermediate agent replies on descendant spans.
+func RecordWorkflowFinalOutput(span *Span, output string) {
+	if span == nil || !span.IsRecording() || output == "" {
+		return
+	}
+	span.SetAttribute("loom.workflow.final_output", true)
+	span.SetAttribute("output.value", span.RedactPreview("output.value", output))
+}
