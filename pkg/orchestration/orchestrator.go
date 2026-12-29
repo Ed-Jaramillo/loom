@@ -405,6 +405,8 @@ func (o *Orchestrator) ExecutePattern(ctx context.Context, pattern *loomv1.Workf
 		return nil, err
 	}
 
+	observability.RecordWorkflowFinalOutput(span, result.GetMergedOutput())
+
 	// Emit completion progress
 	o.emitProgress(WorkflowProgressEvent{
 		PatternType:    patternType,

@@ -322,9 +322,10 @@ func TestForkJoinPattern(t *testing.T) {
 
 // TestPipelinePattern tests the pipeline orchestration pattern.
 func TestPipelinePattern(t *testing.T) {
+	tracer := observability.NewMockTracer()
 	orchestrator := NewOrchestrator(Config{
 		Logger: zaptest.NewLogger(t),
-		Tracer: observability.NewNoOpTracer(),
+		Tracer: tracer,
 	})
 
 	// Create agents for each stage
@@ -344,6 +345,16 @@ func TestPipelinePattern(t *testing.T) {
 	assert.Equal(t, "pipeline", result.PatternType)
 	assert.NotEmpty(t, result.MergedOutput)
 	assert.Equal(t, 3, len(result.AgentResults))
+
+	workflowSpans := tracer.GetSpansByName(observability.SpanWorkflowExecution)
+	require.Len(t, workflowSpans, 1)
+	assert.Equal(t, true, workflowSpans[0].Attributes["loom.workflow.final_output"])
+	assert.Equal(t, result.GetMergedOutput(), workflowSpans[0].Attributes["output.value"])
+	for _, span := range tracer.GetSpans() {
+		if span != workflowSpans[0] {
+			assert.NotContains(t, span.Attributes, "loom.workflow.final_output")
+		}
+	}
 
 	// Verify stage metadata
 	for i, agentResult := range result.AgentResults {
