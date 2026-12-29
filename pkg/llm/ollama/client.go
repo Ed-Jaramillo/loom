@@ -36,6 +36,22 @@ import (
 	"github.com/teradata-labs/loom/pkg/shuttle"
 )
 
+func chatHTTPError(code int, body []byte) error {
+	detail := strings.TrimSpace(string(body))
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) == nil && payload.Error != "" {
+		detail = strings.TrimSpace(payload.Error)
+	}
+	err := fmt.Errorf("API error (status %d): %s", code, string(body))
+	const overflow = "the prompt is longer than the context length currently available to the model"
+	if code == http.StatusBadRequest && strings.EqualFold(strings.TrimSuffix(detail, "."), overflow) {
+		err = fmt.Errorf("%w: %w", llm.ErrContextWindowExceeded, err)
+	}
+	return llm.WrapHTTPStatus(code, err)
+}
+
 // Client implements the LLMProvider interface for Ollama.
 type Client struct {
 	endpoint    string
@@ -782,9 +798,8 @@ func (c *Client) ChatStream(ctx context.Context, messages []llmtypes.Message,
 
 	// Check status code before streaming
 	if httpResp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(httpResp.Body)
-		return nil, llm.WrapHTTPStatus(httpResp.StatusCode,
-			fmt.Errorf("API error (status %d): %s", httpResp.StatusCode, string(respBody)))
+		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, llm.MaxErrorBodyBytes))
+		return nil, chatHTTPError(httpResp.StatusCode, respBody)
 	}
 
 	// 3. Process JSON lines stream (newline-delimited JSON)

@@ -28,8 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
+	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/storage/postgres"
 	"github.com/teradata-labs/loom/pkg/types"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -235,6 +237,18 @@ func TestDedupeReleasesLaunderedCancellation(t *testing.T) {
 // was lost mid-turn, are retryable conditions. They map to ABORTED (what the
 // guide and the PR description promise), and ABORTED is transient, so the
 // dedupe never caches the rejection.
+func TestWrapAgentErrorContextWindow(t *testing.T) {
+	err := wrapAgentError(fmt.Errorf("provider detail: %w", llm.ErrContextWindowExceeded))
+	st := status.Convert(err)
+	require.Equal(t, codes.InvalidArgument, st.Code())
+	require.Contains(t, st.Message(), "provider detail")
+	require.Len(t, st.Details(), 1)
+	info, ok := st.Details()[0].(*errdetails.ErrorInfo)
+	require.True(t, ok)
+	require.Equal(t, "CONTEXT_WINDOW_EXCEEDED", info.GetReason())
+	require.Equal(t, "loom", info.GetDomain())
+}
+
 func TestWrapAgentErrorMapsSessionLeaseErrorsToAborted(t *testing.T) {
 	busy := fmt.Errorf("session s: %w", agent.ErrSessionBusy)
 	lost := fmt.Errorf("%w: renewal failing: %v", agent.ErrSessionLeaseLost, "db down")

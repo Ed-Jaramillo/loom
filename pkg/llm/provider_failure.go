@@ -23,6 +23,10 @@ import (
 	"github.com/aws/smithy-go"
 )
 
+// ErrContextWindowExceeded means the provider rejected the assembled prompt
+// because it exceeded the model's available context window.
+var ErrContextWindowExceeded = errors.New("model context window exceeded")
+
 // ProviderFailure classifies a failed LLM call by whether the provider said
 // "not now" rather than "not this request". It is what a caller outside the
 // provider stack (the gRPC server mapping a failed turn to a status code)

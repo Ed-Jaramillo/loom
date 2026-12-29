@@ -39,6 +39,7 @@ import (
 	llmscheduler "github.com/teradata-labs/loom/pkg/llm/scheduler"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -155,6 +156,17 @@ func wrapAgentError(err error) error {
 	}
 	if errors.Is(err, agent.ErrSessionNotLoaded) {
 		return status.Errorf(codes.Unavailable, "the store cannot load the session yet: %v", err)
+	}
+	if errors.Is(err, llm.ErrContextWindowExceeded) {
+		st := status.New(codes.InvalidArgument, err.Error())
+		withReason, detailErr := st.WithDetails(&errdetails.ErrorInfo{
+			Reason: "CONTEXT_WINDOW_EXCEEDED",
+			Domain: "loom",
+		})
+		if detailErr != nil {
+			return st.Err()
+		}
+		return withReason.Err()
 	}
 	switch llm.ClassifyProviderFailure(err) {
 	case llm.ProviderFailureThrottled:
