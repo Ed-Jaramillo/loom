@@ -4152,7 +4152,7 @@ func (s *MultiAgentServer) SwitchModel(ctx context.Context, req *loomv1.SwitchMo
 		if !ok {
 			return nil, status.Errorf(codes.InvalidArgument, "provider %q not found in pool", req.ProviderName)
 		}
-		ag, _, err := s.getAgent(req.AgentId)
+		ag, err := s.modelSwitchAgent(ctx, req.GetSessionId(), req.GetAgentId())
 		if err != nil {
 			return nil, err
 		}
@@ -4188,8 +4188,7 @@ func (s *MultiAgentServer) SwitchModel(ctx context.Context, req *loomv1.SwitchMo
 		return nil, status.Error(codes.InvalidArgument, "model is required (or use provider_name for pool-based switch)")
 	}
 
-	// Get the agent (uses agent_id from request, or default if not specified)
-	ag, _, err := s.getAgent(req.AgentId)
+	ag, err := s.modelSwitchAgent(ctx, req.GetSessionId(), req.GetAgentId())
 	if err != nil {
 		return nil, err
 	}
@@ -4246,6 +4245,34 @@ func (s *MultiAgentServer) SwitchModel(ctx context.Context, req *loomv1.SwitchMo
 		NewModel:      newModel,
 		Success:       true,
 	}, nil
+}
+
+func (s *MultiAgentServer) modelSwitchAgent(ctx context.Context, sessionID, agentID string) (*agent.Agent, error) {
+	if sessionID == "" {
+		ag, _, err := s.getAgent(agentID)
+		return ag, err
+	}
+
+	owner, _, exists, accessible, err := s.findSessionOwner(ctx, sessionID, postgres.UserIDFromContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if !exists || !accessible {
+		return nil, status.Error(codes.NotFound, "session not found")
+	}
+	if owner == nil {
+		return nil, status.Error(codes.FailedPrecondition, "session has no registered owner agent")
+	}
+	if agentID != "" {
+		selected, _, err := s.getAgent(agentID)
+		if err != nil {
+			return nil, err
+		}
+		if selected != owner {
+			return nil, status.Error(codes.FailedPrecondition, "session belongs to a different agent")
+		}
+	}
+	return owner, nil
 }
 
 // SetProviderPool configures the named provider pool used by ListProviders and ABTest RPCs.
