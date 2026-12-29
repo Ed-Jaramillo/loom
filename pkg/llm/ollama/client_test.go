@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/teradata-labs/loom/pkg/llm"
 	llmtypes "github.com/teradata-labs/loom/pkg/llm/types"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
@@ -306,6 +307,17 @@ func TestClient_Chat_OptionsSet(t *testing.T) {
 
 	_, err := client.Chat(ctx, messages, nil)
 	require.NoError(t, err)
+}
+
+func TestChatHTTPErrorContextWindow(t *testing.T) {
+	const text = "the prompt is longer than the context length currently available to the model."
+	for _, body := range []string{text, `{"error":"` + text + `"}`} {
+		err := chatHTTPError(http.StatusBadRequest, []byte(body))
+		require.ErrorIs(t, err, llm.ErrContextWindowExceeded)
+		require.ErrorContains(t, err, text)
+	}
+	require.NotErrorIs(t, chatHTTPError(http.StatusBadRequest, []byte("unknown model")), llm.ErrContextWindowExceeded)
+	require.NotErrorIs(t, chatHTTPError(http.StatusUnauthorized, []byte(text)), llm.ErrContextWindowExceeded)
 }
 
 func TestClient_Chat_ErrorHandling(t *testing.T) {

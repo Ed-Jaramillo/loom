@@ -31,6 +31,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/storage/postgres"
 	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -994,6 +995,12 @@ func (s *sseStreamWrapper) writeError(err error) {
 		"error":    err.Error(),
 		"stage":    "EXECUTION_STAGE_FAILED",
 		"progress": 0,
+	}
+	for _, detail := range status.Convert(err).Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetDomain() == "loom" {
+			errorEvent["error_reason"] = info.GetReason()
+			break
+		}
 	}
 	data, marshalErr := json.Marshal(errorEvent)
 	if marshalErr != nil {
