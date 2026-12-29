@@ -7689,6 +7689,10 @@
           "type": "string",
           "format": "int64",
           "description": "Bound on one JSON-RPC message from this server (streamable-http only),\nas CONFIGURED. 0 means none was set and the 16 MiB default\n(transport.DefaultMaxResponseBytes) is in force; reporting the configured\nvalue rather than the effective one keeps \"unset\" distinguishable from\n\"explicitly 16 MiB\". Reported whatever the transport, so a stdio server\nshows what its config says even though the bound does not apply there."
+        },
+        "protocolVersion": {
+          "type": "string",
+          "description": "Protocol revision negotiated with this MCP server. Empty when disconnected."
         }
       },
       "description": "MCPServerInfo provides information about an MCP server."

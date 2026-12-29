@@ -649,6 +649,23 @@ func TestAddMCPServerStreamableHTTP(t *testing.T) {
 		assert.Equal(t, url, v.GetString("mcp.servers.remote.url"))
 		assert.True(t, v.GetBool("mcp.servers.remote.enable_sessions"))
 		assert.True(t, v.GetBool("mcp.servers.remote.enable_resumption"))
+
+		client, err := mgr.GetClient("remote")
+		require.NoError(t, err)
+		negotiated := client.NegotiatedVersion()
+		require.NotEmpty(t, negotiated)
+		list, err := srv.ListMCPServers(ctx, &loomv1.ListMCPServersRequest{})
+		require.NoError(t, err)
+		require.Len(t, list.GetServers(), 1)
+		assert.Equal(t, negotiated, list.GetServers()[0].GetProtocolVersion())
+		info, err := srv.GetMCPServer(ctx, &loomv1.GetMCPServerRequest{ServerName: "remote"})
+		require.NoError(t, err)
+		assert.Equal(t, negotiated, info.GetProtocolVersion())
+
+		require.NoError(t, mgr.StopServer("remote"))
+		info, err = srv.GetMCPServer(ctx, &loomv1.GetMCPServerRequest{ServerName: "remote"})
+		require.NoError(t, err)
+		assert.Empty(t, info.GetProtocolVersion())
 	})
 
 	t.Run("missing_url_rejected_locally", func(t *testing.T) {
