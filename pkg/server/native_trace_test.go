@@ -143,6 +143,25 @@ func TestGetTrace_ReturnsTheWholeTurn(t *testing.T) {
 	}
 }
 
+func TestModelSwitchResolvesTheSessionAgent(t *testing.T) {
+	guide := agent.NewAgent(&mockBackend{}, &twoCallToolLLM{})
+	worker := agent.NewAgent(&mockBackend{}, &twoCallToolLLM{})
+	srv := NewMultiAgentServer(map[string]*agent.Agent{"guide": guide, "worker": worker}, nil)
+	ctx := context.Background()
+	session, err := srv.CreateSession(ctx, &loomv1.CreateSessionRequest{AgentId: worker.GetID()})
+	require.NoError(t, err)
+
+	resolved, err := srv.modelSwitchAgent(ctx, session.GetId(), "")
+	require.NoError(t, err)
+	require.Same(t, worker, resolved)
+	resolved, err = srv.modelSwitchAgent(ctx, session.GetId(), worker.GetID())
+	require.NoError(t, err)
+	require.Same(t, worker, resolved)
+
+	_, err = srv.modelSwitchAgent(ctx, session.GetId(), guide.GetID())
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
 // sprint renders an attribute value as GetTrace does.
 func sprint(v interface{}) string {
 	return convertSpanToProto(&observability.Span{Attributes: map[string]interface{}{"v": v}}).Attributes["v"]
