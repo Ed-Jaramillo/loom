@@ -379,6 +379,10 @@
             "type": "object",
             "$ref": "#/definitions/v1TraceSourceStats"
           }
+        },
+        "traceStoreId": {
+          "type": "string",
+          "description": "Opaque logical ID of this trace store, if supported by the backend."
         }
       }
     },

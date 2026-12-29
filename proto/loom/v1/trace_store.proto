@@ -154,4 +154,7 @@ message GetTraceStoreStatsResponse {
   int32 total_traces = 1;
   int64 total_spans = 2;
   repeated TraceSourceStats sources = 3;
+
+  // Opaque logical ID of this trace store, if supported by the backend.
+  string trace_store_id = 4;
 }

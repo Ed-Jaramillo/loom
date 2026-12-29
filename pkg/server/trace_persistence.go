@@ -211,7 +211,23 @@ func (s *MultiAgentServer) storedTraceFromDB(ctx context.Context, traceID string
 	if err != nil || !found || !s.ownerAccessibleBy(postgres.UserIDFromContext(ctx), owner) {
 		return nil, err
 	}
-	return dbTraceToProto(traceID, spans), nil
+	trace := dbTraceToProto(traceID, spans)
+	trace.TraceStoreId = traceDBIdentity(ctx, db, s.logger)
+	return trace, nil
+}
+
+func traceDBIdentity(ctx context.Context, db tracedb.Store, logger *zap.Logger) string {
+	store, ok := db.(interface {
+		TraceStoreID(context.Context) (string, error)
+	})
+	if !ok {
+		return ""
+	}
+	id, err := store.TraceStoreID(ctx)
+	if err != nil && logger != nil {
+		logger.Warn("Trace store identity unavailable", zap.Error(err))
+	}
+	return id
 }
 
 func dbTraceToProto(traceID string, spans []*tracedb.Span) *loomv1.Trace {
@@ -360,7 +376,7 @@ func (t *TraceStoreServiceImpl) GetTraceStoreStats(ctx context.Context, _ *loomv
 	if err != nil {
 		return nil, traceDBErr(err)
 	}
-	out := &loomv1.GetTraceStoreStatsResponse{}
+	out := &loomv1.GetTraceStoreStatsResponse{TraceStoreId: traceDBIdentity(ctx, t.db, t.srv.logger)}
 	for _, st := range stats {
 		out.TotalTraces += int32(st.Traces) // #nosec G115 -- trace counts fit int32
 		out.TotalSpans += st.Spans

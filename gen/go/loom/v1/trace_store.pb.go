@@ -858,10 +858,12 @@ func (*GetTraceStoreStatsRequest) Descriptor() ([]byte, []int) {
 }
 
 type GetTraceStoreStatsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TotalTraces   int32                  `protobuf:"varint,1,opt,name=total_traces,json=totalTraces,proto3" json:"total_traces,omitempty"`
-	TotalSpans    int64                  `protobuf:"varint,2,opt,name=total_spans,json=totalSpans,proto3" json:"total_spans,omitempty"`
-	Sources       []*TraceSourceStats    `protobuf:"bytes,3,rep,name=sources,proto3" json:"sources,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	TotalTraces int32                  `protobuf:"varint,1,opt,name=total_traces,json=totalTraces,proto3" json:"total_traces,omitempty"`
+	TotalSpans  int64                  `protobuf:"varint,2,opt,name=total_spans,json=totalSpans,proto3" json:"total_spans,omitempty"`
+	Sources     []*TraceSourceStats    `protobuf:"bytes,3,rep,name=sources,proto3" json:"sources,omitempty"`
+	// Opaque logical ID of this trace store, if supported by the backend.
+	TraceStoreId  string `protobuf:"bytes,4,opt,name=trace_store_id,json=traceStoreId,proto3" json:"trace_store_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -915,6 +917,13 @@ func (x *GetTraceStoreStatsResponse) GetSources() []*TraceSourceStats {
 		return x.Sources
 	}
 	return nil
+}
+
+func (x *GetTraceStoreStatsResponse) GetTraceStoreId() string {
+	if x != nil {
+		return x.TraceStoreId
+	}
+	return ""
 }
 
 var File_loom_v1_trace_store_proto protoreflect.FileDescriptor
@@ -1005,12 +1014,13 @@ const file_loom_v1_trace_store_proto_rawDesc = "" +
 	"\x05spans\x18\x03 \x01(\x03R\x05spans\x12$\n" +
 	"\x0efirst_start_us\x18\x04 \x01(\x03R\ffirstStartUs\x12\"\n" +
 	"\rlast_start_us\x18\x05 \x01(\x03R\vlastStartUs\"\x1b\n" +
-	"\x19GetTraceStoreStatsRequest\"\x95\x01\n" +
+	"\x19GetTraceStoreStatsRequest\"\xbb\x01\n" +
 	"\x1aGetTraceStoreStatsResponse\x12!\n" +
 	"\ftotal_traces\x18\x01 \x01(\x05R\vtotalTraces\x12\x1f\n" +
 	"\vtotal_spans\x18\x02 \x01(\x03R\n" +
 	"totalSpans\x123\n" +
-	"\asources\x18\x03 \x03(\v2\x19.loom.v1.TraceSourceStatsR\asources2\x8f\x03\n" +
+	"\asources\x18\x03 \x03(\v2\x19.loom.v1.TraceSourceStatsR\asources\x12$\n" +
+	"\x0etrace_store_id\x18\x04 \x01(\tR\ftraceStoreId2\x8f\x03\n" +
 	"\x11TraceStoreService\x12p\n" +
 	"\n" +
 	"ListTraces\x12\x1a.loom.v1.ListTracesRequest\x1a\x1b.loom.v1.ListTracesResponse\")\x82\xd3\xe4\x93\x02#Z\x15:\x01*\"\x10/v1/traces:query\x12\n" +
