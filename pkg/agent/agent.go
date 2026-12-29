@@ -2269,6 +2269,9 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 		AgentID:       a.GetID(), // Track which agent received this message
 		Timestamp:     time.Now(),
 	}, true)
+	if persistErr == nil && userMsg.ID != "" {
+		span.SetAttribute("loom.turn.request_message_id", userMsg.ID)
+	}
 	if _, scoped := ProjectExecution(ctx); scoped && persistErr != nil {
 		a.memory.DeleteSession(sessionID)
 		return nil, fmt.Errorf("persist project turn: %w", persistErr)
@@ -2438,7 +2441,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// SUM(messages.cost) over the session equals the whole conversation's
 	// cost.
 	row := response.rowUsage()
-	_, replyPersisted := a.appendMessage(ctx, session, Message{
+	replyMsg, replyPersisted := a.appendMessage(ctx, session, Message{
 		Role: "assistant",
 		// Turn-ending message: thinking text rides for persistence; no blocks
 		// are carried, as no later call of this turn replays them. (Settled
@@ -2462,6 +2465,8 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	}, false)
 	if !replyPersisted {
 		a.moveRefusedRowCost(ctx, session, row, span)
+	} else if replyMsg.ID != "" {
+		span.SetAttribute("loom.turn.reply_message_id", replyMsg.ID)
 	}
 	a.pruneFinishedTurn(ctx, session.ID, replyPersisted)
 
