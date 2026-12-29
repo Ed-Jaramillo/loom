@@ -11701,12 +11701,12 @@
         "maxRounds": {
           "type": "integer",
           "format": "int32",
-          "title": "Maximum execution rounds (default: 3)"
+          "description": "Optional ceiling for the agent conversation loop in server Weave and\nStreamWeave. Zero uses the agent's configured limit. A positive cap\ncannot raise that limit. Final synthesis and auxiliary calls are separate."
         },
         "timeoutSeconds": {
           "type": "integer",
           "format": "int32",
-          "title": "Timeout in seconds (default: 300)"
+          "description": "Optional server-side deadline, in seconds, for Weave and StreamWeave.\nZero leaves the caller's context deadline in force."
         },
         "context": {
           "type": "object",

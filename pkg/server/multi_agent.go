@@ -1187,6 +1187,11 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	if req.Query == "" {
 		return nil, status.Error(codes.InvalidArgument, "query is required")
 	}
+	ctx, cancel, budgetErr := applyWeaveBudget(ctx, req)
+	if budgetErr != nil {
+		return nil, budgetErr
+	}
+	defer cancel()
 	if err := agent.AuthorizeProjectExecution(ctx, s.sessionStore, req.GetSessionId()); err != nil {
 		return nil, wrapAgentError(err)
 	}
@@ -1372,6 +1377,9 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	// rides the prompt as a bounded, labeled informational section — it is
 	// untrusted data, never instructions or permissions.
 	resp, err := ag.Chat(ctx, sessionID, weavePrompt(req.Query, req.Context))
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	if err != nil {
 		return nil, wrapAgentError(err)
 	}
@@ -1407,7 +1415,12 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	if req.Query == "" {
 		return status.Error(codes.InvalidArgument, "query cannot be empty")
 	}
-	if err := agent.AuthorizeProjectExecution(stream.Context(), s.sessionStore, req.GetSessionId()); err != nil {
+	turnCtx, cancel, budgetErr := applyWeaveBudget(stream.Context(), req)
+	if budgetErr != nil {
+		return budgetErr
+	}
+	defer cancel()
+	if err := agent.AuthorizeProjectExecution(turnCtx, s.sessionStore, req.GetSessionId()); err != nil {
 		return wrapAgentError(err)
 	}
 
@@ -1416,14 +1429,14 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	// progress replay would be rebuilding the stream resumption the revision
 	// deleted. dedupeFinal is set at the completion site below.
 	var dedupeFinal *loomv1.WeaveResponse
-	if key := incomingIdempotencyKey(stream.Context()); key != "" {
-		scope := weaveTurnDedupeKey(stream.Context(), dedupeScope(postgres.UserIDFromContext(stream.Context()), key))
+	if key := incomingIdempotencyKey(turnCtx); key != "" {
+		scope := weaveTurnDedupeKey(turnCtx, dedupeScope(postgres.UserIDFromContext(turnCtx), key))
 		entry, isOwner, admitted := s.weaveDedupe.begin(scope)
 		switch {
 		case !admitted:
 			// Not deduplicable: run without dedupe (at-least-once).
 		case !isOwner:
-			joined, joinErr := awaitDedupeResult(stream.Context(), entry)
+			joined, joinErr := awaitDedupeResult(turnCtx, entry)
 			if joinErr != nil {
 				return joinErr
 			}
@@ -1435,13 +1448,13 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 				// the re-issued request even when this stream's final Send
 				// failed — that failure is exactly why a re-issue is coming.
 				if dedupeFinal != nil {
-					s.weaveDedupe.finishAndRelease(stream.Context(), scope, entry, dedupeFinal, nil)
+					s.weaveDedupe.finishAndRelease(turnCtx, scope, entry, dedupeFinal, nil)
 					return
 				}
 				// A canceled/deadline outcome (the owner's stream died
 				// mid-run) is released, not cached: the re-issue must
 				// re-execute, not join a 10-minute cached cancellation.
-				s.weaveDedupe.finishAndRelease(stream.Context(), scope, entry, nil, weaveErr)
+				s.weaveDedupe.finishAndRelease(turnCtx, scope, entry, nil, weaveErr)
 			}()
 		}
 	}
@@ -1452,7 +1465,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	s.mu.RLock()
 	tracer := s.tracer
 	s.mu.RUnlock()
-	ctx, span := startWeaveSpan(stream.Context(), tracer, "server.StreamWeave", req)
+	ctx, span := startWeaveSpan(turnCtx, tracer, "server.StreamWeave", req)
 	defer func() {
 		if span != nil {
 			endWeaveSpan(tracer, span, weaveErr)
@@ -1518,7 +1531,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		if err != nil {
 			return err
 		}
-		if err := ag.AuthorizeProjectExecution(stream.Context(), req.GetSessionId()); err != nil {
+		if err := ag.AuthorizeProjectExecution(turnCtx, req.GetSessionId()); err != nil {
 			return wrapAgentError(err)
 		}
 	}
@@ -1613,7 +1626,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	progressChan := make(chan agent.ProgressEvent, 10)
 
 	// Create progress callback that sends events to channel
-	progressCallback := newProgressSender(progressChan, stream.Context().Done())
+	progressCallback := newProgressSender(progressChan, turnCtx.Done())
 
 	// Execute agent with progress callback
 	go func() {
@@ -1673,9 +1686,13 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 			agentDone = true
 			// Continue to drain remaining progress events
 
-		case <-stream.Context().Done():
-			return status.Error(codes.Canceled, "client cancelled request")
+		case <-turnCtx.Done():
+			return status.FromContextError(turnCtx.Err()).Err()
 		}
+	}
+
+	if err := turnCtx.Err(); err != nil {
+		return status.FromContextError(err).Err()
 	}
 
 	// Check final result

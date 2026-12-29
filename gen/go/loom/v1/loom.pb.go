@@ -462,9 +462,12 @@ type WeaveRequest struct {
 	SessionId string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// Backend configuration overrides (optional)
 	BackendConfig map[string]string `protobuf:"bytes,3,rep,name=backend_config,json=backendConfig,proto3" json:"backend_config,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// Maximum execution rounds (default: 3)
+	// Optional ceiling for the agent conversation loop in server Weave and
+	// StreamWeave. Zero uses the agent's configured limit. A positive cap
+	// cannot raise that limit. Final synthesis and auxiliary calls are separate.
 	MaxRounds int32 `protobuf:"varint,4,opt,name=max_rounds,json=maxRounds,proto3" json:"max_rounds,omitempty"`
-	// Timeout in seconds (default: 300)
+	// Optional server-side deadline, in seconds, for Weave and StreamWeave.
+	// Zero leaves the caller's context deadline in force.
 	TimeoutSeconds int32 `protobuf:"varint,5,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
 	// Context variables for prompt interpolation
 	Context map[string]string `protobuf:"bytes,6,rep,name=context,proto3" json:"context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`

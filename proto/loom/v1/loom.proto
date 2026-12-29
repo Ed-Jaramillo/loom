@@ -843,10 +843,13 @@ message WeaveRequest {
   // Backend configuration overrides (optional)
   map<string, string> backend_config = 3;
 
-  // Maximum execution rounds (default: 3)
+  // Optional ceiling for the agent conversation loop in server Weave and
+  // StreamWeave. Zero uses the agent's configured limit. A positive cap
+  // cannot raise that limit. Final synthesis and auxiliary calls are separate.
   int32 max_rounds = 4;
 
-  // Timeout in seconds (default: 300)
+  // Optional server-side deadline, in seconds, for Weave and StreamWeave.
+  // Zero leaves the caller's context deadline in force.
   int32 timeout_seconds = 5;
 
   // Context variables for prompt interpolation
