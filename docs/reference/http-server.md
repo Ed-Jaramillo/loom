@@ -69,6 +69,11 @@ operations also depend on the services enabled in the server.
 - `DELETE /v1/sessions/{session_id}` - Delete session
 - `POST /v1/weave:stream` - Stream agent execution (SSE)
 
+On a single-tenant server with the SQLite workspace store, starting a new
+Weave turn on an existing session linked to paused work returns `Aborted`.
+The check applies to unary and streaming Weave, including the HTTP gateway.
+It runs at turn admission and does not cancel work already in progress.
+
 When a session is not already in memory, a storage load or authorization error
 stops the turn instead of starting a fresh conversation under that session ID.
 This changes previous fallback behavior during storage failures. Restore storage

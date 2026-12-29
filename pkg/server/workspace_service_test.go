@@ -101,6 +101,36 @@ func TestWorkspaceService_ImportDesktopState(t *testing.T) {
 	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
+func TestWorkspacePauseBlocksUnaryAndStreamingAdmission(t *testing.T) {
+	ws, _, ctx := newWorkspaceServices(t)
+	provider := &twoCallToolLLM{}
+	srv, _ := nativeTraceServer(t, provider, noopTestTool{})
+	srv.SetSingleTenantWorkspaceAdmission(ws.store)
+
+	req := &loomv1.WeaveRequest{Query: "first turn", SessionId: "pause-admission"}
+	_, err := srv.Weave(ctx, req)
+	require.NoError(t, err)
+	calls := provider.callCount()
+
+	work := &loomv1.WorkspaceRecord{
+		Kind: "work_item", Id: "w", SessionId: req.GetSessionId(), Status: "paused", DataJson: "{}",
+	}
+	_, err = ws.PutRecord(ctx, &loomv1.PutRecordRequest{Record: work})
+	require.NoError(t, err)
+	_, err = srv.Weave(ctx, req)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	stream := &mockStreamWeaveStream{ctx: ctx}
+	require.Equal(t, codes.Aborted, status.Code(srv.StreamWeave(req, stream)))
+	require.Equal(t, calls, provider.callCount())
+
+	work.Status = "active"
+	_, err = ws.PutRecord(ctx, &loomv1.PutRecordRequest{Record: work})
+	require.NoError(t, err)
+	_, err = srv.Weave(ctx, req)
+	require.NoError(t, err)
+	require.Greater(t, provider.callCount(), calls)
+}
+
 func TestNotesService_SaveLinksHistoryExport(t *testing.T) {
 	_, ns, ctx := newWorkspaceServices(t)
 	a, err := ns.SaveNote(ctx, &loomv1.SaveNoteRequest{ProjectId: "p", Path: "a", Markdown: "Links to [[b]].", Author: "user"})

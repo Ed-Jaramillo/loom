@@ -116,6 +116,8 @@ type MultiAgentServer struct {
 	// Workflow execution storage
 	workflowStore *WorkflowStore
 
+	workspaceAdmission workspaceAdmissionStore
+
 	// Agent registry for workflow execution
 	registry *agent.Registry
 	// spawnEnabled is the explicit opt-in path for programmatic embedders that
@@ -1314,6 +1316,9 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		return nil, doorErr
 	}
 	defer releaseDoor()
+	if err := s.checkWorkspaceAdmission(ctx, sessionID, sessionResumed); err != nil {
+		return nil, err
+	}
 
 	// Add progress multiplexer to context if available for this agent
 	s.mu.RLock()
@@ -1545,6 +1550,9 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		return doorErr
 	}
 	defer releaseDoor()
+	if err := s.checkWorkspaceAdmission(ctx, sessionID, sessionResumed); err != nil {
+		return err
+	}
 
 	// Register manage_ephemeral_agents tool only when the agent config
 	// explicitly opts in via tools.builtin. This prevents agents from
