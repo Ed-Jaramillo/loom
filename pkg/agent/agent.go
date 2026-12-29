@@ -3214,6 +3214,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	ctx = withSpanContext(ctx, loopCtx)
 
 	session := ctx.Session()
+	maxTurns := effectiveTurnRoundLimit(ctx, a.config.MaxTurns)
 
 	// folds records the folds this turn committed, by the in-loop fold or by a
 	// relief pass, and its unusable fold replies; a turn that ends with a
@@ -3270,7 +3271,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	// Debug: Print config values
 	if os.Getenv("LOOM_DEBUG_BEDROCK") == "1" {
 		fmt.Printf("\n=== CONVERSATION LOOP DEBUG ===\n")
-		fmt.Printf("MaxTurns: %d\n", a.config.MaxTurns)
+		fmt.Printf("MaxTurns: %d\n", maxTurns)
 		fmt.Printf("MaxToolExecutions: %d\n", a.config.MaxToolExecutions)
 		fmt.Printf("=== END DEBUG ===\n\n")
 	}
@@ -3317,7 +3318,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 	}
 
 	// Conversation loop
-	for turnCount < a.config.MaxTurns && toolExecutionCount < a.config.MaxToolExecutions {
+	for turnCount < maxTurns && toolExecutionCount < a.config.MaxToolExecutions {
 		if leaseErr := sessionLeaseLost(ctx); leaseErr != nil {
 			return nil, leaseErr
 		}
@@ -3336,7 +3337,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 		span.AddEvent("turn.started", map[string]interface{}{
 			"turn":                turnCount,
 			"tool_executions":     toolExecutionCount,
-			"max_turns":           a.config.MaxTurns,
+			"max_turns":           maxTurns,
 			"max_tool_executions": a.config.MaxToolExecutions,
 		})
 
@@ -3357,7 +3358,7 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 			// Check tool execution reminder
 			toolReminder := buildSoftReminder(toolExecutionCount, a.config.MaxToolExecutions)
 			// Check turn count reminder
-			turnReminder := buildTurnReminder(turnCount, a.config.MaxTurns)
+			turnReminder := buildTurnReminder(turnCount, maxTurns)
 
 			reminders = append(reminders,
 				TurnReminder{Kind: ReminderToolBudget, Text: toolReminder},
@@ -3368,9 +3369,9 @@ func (a *Agent) runConversationLoop(ctx Context) (retResp *Response, retErr erro
 					"tool_count":        toolExecutionCount,
 					"turn_count":        turnCount,
 					"max_tools":         a.config.MaxToolExecutions,
-					"max_turns":         a.config.MaxTurns,
+					"max_turns":         maxTurns,
 					"tool_threshold":    int(float64(a.config.MaxToolExecutions) * 0.75),
-					"turn_threshold":    int(float64(a.config.MaxTurns) * 0.75),
+					"turn_threshold":    int(float64(maxTurns) * 0.75),
 					"has_tool_reminder": toolReminder != "",
 					"has_turn_reminder": turnReminder != "",
 				})
@@ -4736,6 +4737,7 @@ func (a *Agent) maybeExtractAfterTool(ctx context.Context, session *Session, too
 // call's own. folds is the turn's notice: a relief pass of this send that
 // sheds is counted in it and announced (foldNotice.announce); nil skips that.
 func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *observability.Span, memoryNote, parentNote string, turnCount, toolExecutionCount int, allToolExecutions []ToolExecution, turnUsage Usage, turnCalls int, unbilled Usage, folds *foldNotice) (*Response, error) {
+	maxTurns := effectiveTurnRoundLimit(ctx, a.config.MaxTurns)
 	// Add a synthesis request to the conversation
 	// Include explicit format instructions since they may have been compressed in context
 	synthesisPrompt := "You must provide your final answer NOW with whatever information you have gathered so far. Summarize your findings: what actions were taken, what results were produced, and any remaining steps the user would need to complete manually. Be concise and actionable. You MUST respond with text — do not return an empty response."
@@ -4816,7 +4818,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 			Metadata: map[string]interface{}{
 				"turns":           turnCount,
 				"tool_executions": toolExecutionCount,
-				"max_turns_hit":   turnCount >= a.config.MaxTurns,
+				"max_turns_hit":   turnCount >= maxTurns,
 				"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
 				"synthesis_error": err.Error(),
 			},
@@ -4835,7 +4837,7 @@ func (a *Agent) synthesizeFinalResponse(ctx Context, session *Session, span *obs
 	synthMeta := map[string]interface{}{
 		"turns":           turnCount + 1, // Include synthesis turn
 		"tool_executions": toolExecutionCount,
-		"max_turns_hit":   turnCount >= a.config.MaxTurns,
+		"max_turns_hit":   turnCount >= maxTurns,
 		"max_exec_hit":    toolExecutionCount >= a.config.MaxToolExecutions,
 		"synthesized":     true,
 	}

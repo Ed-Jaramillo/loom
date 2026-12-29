@@ -143,6 +143,41 @@ func TestGetTrace_ReturnsTheWholeTurn(t *testing.T) {
 	}
 }
 
+func TestWeaveRequestBudget(t *testing.T) {
+	running := &twoCallToolLLM{}
+	srv, mock := nativeTraceServer(t, running, noopTestTool{})
+	ctx := context.Background()
+	req := &loomv1.WeaveRequest{Query: "run tool then answer", MaxRounds: 1}
+	reply, err := srv.Weave(ctx, req)
+	require.NoError(t, err)
+	scope := recorded(mock, reply.GetTraceId())
+	var limited bool
+	for _, span := range scope {
+		if span.Attributes["conversation.max_turns_hit"] == true {
+			limited = true
+		}
+	}
+	require.True(t, limited, "the first tool round exhausted the requested ceiling")
+
+	req.MaxRounds = -1
+	_, err = srv.Weave(ctx, req)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Equal(t, codes.InvalidArgument, status.Code(srv.StreamWeave(req, &mockStreamWeaveStream{ctx: ctx})))
+
+	parent, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	req.MaxRounds = 0
+	req.TimeoutSeconds = 10
+	budgeted, cancel, err := applyWeaveBudget(parent, req)
+	require.NoError(t, err)
+	defer cancel()
+	before, ok := parent.Deadline()
+	require.True(t, ok)
+	after, ok := budgeted.Deadline()
+	require.True(t, ok)
+	require.Equal(t, before, after)
+}
+
 // sprint renders an attribute value as GetTrace does.
 func sprint(v interface{}) string {
 	return convertSpanToProto(&observability.Span{Attributes: map[string]interface{}{"v": v}}).Attributes["v"]
