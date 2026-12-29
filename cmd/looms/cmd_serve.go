@@ -3791,6 +3791,8 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("gRPC reflection enabled")
 	}
 
+	grpcHealth := registerGRPCCapabilities(grpcServer)
+
 	// Start hot-reload watchers for pattern libraries
 	ctx := context.Background()
 	if err := loomService.StartHotReload(ctx, nil); err != nil {
@@ -4490,6 +4492,8 @@ func runServe(cmd *cobra.Command, args []string) {
 				logger.Info("TLS manager stopped")
 			}
 		}
+
+		grpcHealth.Shutdown()
 
 		// Graceful stop with timeout (10 seconds max)
 		// After timeout, force stop to prevent hanging indefinitely

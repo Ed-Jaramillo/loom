@@ -56,6 +56,15 @@ can still supply a nonzero value without a presence flag.
 - **OpenAPI Spec**: `GET /openapi.json`
 - **SSE Streaming**: `POST /v1/weave:stream`
 
+### Native gRPC service discovery
+
+Native clients can call `grpc.health.v1.Health/Check` with a fully qualified
+service name such as `loom.v1.JudgeService`. Loom reports `SERVING` for a
+registered service and `NOT_FOUND` for an unregistered service. A serving
+status confirms registration. Application configuration and RPC permissions
+are evaluated by the service itself. The check uses the gRPC server's
+configured connection and authentication policies.
+
 ### API Endpoints
 
 The gateway registers Loom, Task, SkillsImport, Workspace, Notes, TraceStore
