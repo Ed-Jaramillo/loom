@@ -1314,7 +1314,9 @@ type ImportDesktopStateRequest struct {
 	// contents. A file the backend does not know is kept whole as UI state.
 	Files map[string]string `protobuf:"bytes,1,rep,name=files,proto3" json:"files,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// The webview's localStorage, key to raw value.
-	LocalStorage  map[string]string `protobuf:"bytes,2,rep,name=local_storage,json=localStorage,proto3" json:"local_storage,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	LocalStorage map[string]string `protobuf:"bytes,2,rep,name=local_storage,json=localStorage,proto3" json:"local_storage,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Optional Markdown import committed in the same transaction as desktop state.
+	Markdown      *ImportMarkdownRequest `protobuf:"bytes,3,opt,name=markdown,proto3" json:"markdown,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1363,6 +1365,13 @@ func (x *ImportDesktopStateRequest) GetLocalStorage() map[string]string {
 	return nil
 }
 
+func (x *ImportDesktopStateRequest) GetMarkdown() *ImportMarkdownRequest {
+	if x != nil {
+		return x.Markdown
+	}
+	return nil
+}
+
 type ImportDesktopStateResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Records, UI state values and identity fields stored, by kind.
@@ -1370,8 +1379,10 @@ type ImportDesktopStateResponse struct {
 	// True when this exact content was imported before; nothing changed.
 	AlreadyImported bool   `protobuf:"varint,2,opt,name=already_imported,json=alreadyImported,proto3" json:"already_imported,omitempty"`
 	SourceSha256    string `protobuf:"bytes,3,opt,name=source_sha256,json=sourceSha256,proto3" json:"source_sha256,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Present when the request included a Markdown import.
+	Markdown      *ImportMarkdownResponse `protobuf:"bytes,4,opt,name=markdown,proto3" json:"markdown,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ImportDesktopStateResponse) Reset() {
@@ -1423,6 +1434,13 @@ func (x *ImportDesktopStateResponse) GetSourceSha256() string {
 		return x.SourceSha256
 	}
 	return ""
+}
+
+func (x *ImportDesktopStateResponse) GetMarkdown() *ImportMarkdownResponse {
+	if x != nil {
+		return x.Markdown
+	}
+	return nil
 }
 
 type Note struct {
@@ -3286,21 +3304,23 @@ const file_loom_v1_workspace_proto_rawDesc = "" +
 	"\x14DeleteUIStateRequest\x12\x14\n" +
 	"\x05scope\x18\x01 \x01(\tR\x05scope\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\"\x17\n" +
-	"\x15DeleteUIStateResponse\"\xb6\x02\n" +
+	"\x15DeleteUIStateResponse\"\xf2\x02\n" +
 	"\x19ImportDesktopStateRequest\x12C\n" +
 	"\x05files\x18\x01 \x03(\v2-.loom.v1.ImportDesktopStateRequest.FilesEntryR\x05files\x12Y\n" +
-	"\rlocal_storage\x18\x02 \x03(\v24.loom.v1.ImportDesktopStateRequest.LocalStorageEntryR\flocalStorage\x1a8\n" +
+	"\rlocal_storage\x18\x02 \x03(\v24.loom.v1.ImportDesktopStateRequest.LocalStorageEntryR\flocalStorage\x12:\n" +
+	"\bmarkdown\x18\x03 \x01(\v2\x1e.loom.v1.ImportMarkdownRequestR\bmarkdown\x1a8\n" +
 	"\n" +
 	"FilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a?\n" +
 	"\x11LocalStorageEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf0\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xad\x02\n" +
 	"\x1aImportDesktopStateResponse\x12G\n" +
 	"\x06counts\x18\x01 \x03(\v2/.loom.v1.ImportDesktopStateResponse.CountsEntryR\x06counts\x12)\n" +
 	"\x10already_imported\x18\x02 \x01(\bR\x0falreadyImported\x12#\n" +
-	"\rsource_sha256\x18\x03 \x01(\tR\fsourceSha256\x1a9\n" +
+	"\rsource_sha256\x18\x03 \x01(\tR\fsourceSha256\x12;\n" +
+	"\bmarkdown\x18\x04 \x01(\v2\x1f.loom.v1.ImportMarkdownResponseR\bmarkdown\x1a9\n" +
 	"\vCountsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xdc\x02\n" +
@@ -3545,72 +3565,74 @@ var file_loom_v1_workspace_proto_depIdxs = []int32{
 	15, // 9: loom.v1.ListUIStateResponse.states:type_name -> loom.v1.UIStateValue
 	55, // 10: loom.v1.ImportDesktopStateRequest.files:type_name -> loom.v1.ImportDesktopStateRequest.FilesEntry
 	56, // 11: loom.v1.ImportDesktopStateRequest.local_storage:type_name -> loom.v1.ImportDesktopStateRequest.LocalStorageEntry
-	57, // 12: loom.v1.ImportDesktopStateResponse.counts:type_name -> loom.v1.ImportDesktopStateResponse.CountsEntry
-	24, // 13: loom.v1.SaveNoteResponse.note:type_name -> loom.v1.Note
-	24, // 14: loom.v1.GetNoteResponse.note:type_name -> loom.v1.Note
-	24, // 15: loom.v1.ListNotesResponse.notes:type_name -> loom.v1.Note
-	24, // 16: loom.v1.DeleteNoteResponse.note:type_name -> loom.v1.Note
-	24, // 17: loom.v1.RestoreNoteResponse.note:type_name -> loom.v1.Note
-	25, // 18: loom.v1.GetNoteHistoryResponse.versions:type_name -> loom.v1.NoteVersion
-	24, // 19: loom.v1.SearchNotesResponse.notes:type_name -> loom.v1.Note
-	26, // 20: loom.v1.GetNoteLinksResponse.outgoing:type_name -> loom.v1.NoteLink
-	26, // 21: loom.v1.GetNoteLinksResponse.backlinks:type_name -> loom.v1.NoteLink
-	27, // 22: loom.v1.AssociateNoteRequest.association:type_name -> loom.v1.NoteAssociation
-	27, // 23: loom.v1.ListNoteAssociationsResponse.associations:type_name -> loom.v1.NoteAssociation
-	50, // 24: loom.v1.ImportMarkdownRequest.files:type_name -> loom.v1.MarkdownFile
-	58, // 25: loom.v1.ImportMarkdownResponse.counts:type_name -> loom.v1.ImportMarkdownResponse.CountsEntry
-	50, // 26: loom.v1.ExportMarkdownResponse.files:type_name -> loom.v1.MarkdownFile
-	1,  // 27: loom.v1.WorkspaceService.GetInstallation:input_type -> loom.v1.GetInstallationRequest
-	5,  // 28: loom.v1.WorkspaceService.PutRecord:input_type -> loom.v1.PutRecordRequest
-	7,  // 29: loom.v1.WorkspaceService.GetRecord:input_type -> loom.v1.GetRecordRequest
-	9,  // 30: loom.v1.WorkspaceService.ListRecords:input_type -> loom.v1.ListRecordsRequest
-	11, // 31: loom.v1.WorkspaceService.DeleteRecord:input_type -> loom.v1.DeleteRecordRequest
-	13, // 32: loom.v1.WorkspaceService.GetRecordHistory:input_type -> loom.v1.GetRecordHistoryRequest
-	16, // 33: loom.v1.WorkspaceService.PutUIState:input_type -> loom.v1.PutUIStateRequest
-	18, // 34: loom.v1.WorkspaceService.ListUIState:input_type -> loom.v1.ListUIStateRequest
-	20, // 35: loom.v1.WorkspaceService.DeleteUIState:input_type -> loom.v1.DeleteUIStateRequest
-	22, // 36: loom.v1.WorkspaceService.ImportDesktopState:input_type -> loom.v1.ImportDesktopStateRequest
-	28, // 37: loom.v1.NotesService.SaveNote:input_type -> loom.v1.SaveNoteRequest
-	30, // 38: loom.v1.NotesService.GetNote:input_type -> loom.v1.GetNoteRequest
-	32, // 39: loom.v1.NotesService.ListNotes:input_type -> loom.v1.ListNotesRequest
-	34, // 40: loom.v1.NotesService.DeleteNote:input_type -> loom.v1.DeleteNoteRequest
-	36, // 41: loom.v1.NotesService.RestoreNote:input_type -> loom.v1.RestoreNoteRequest
-	38, // 42: loom.v1.NotesService.GetNoteHistory:input_type -> loom.v1.GetNoteHistoryRequest
-	40, // 43: loom.v1.NotesService.SearchNotes:input_type -> loom.v1.SearchNotesRequest
-	42, // 44: loom.v1.NotesService.GetNoteLinks:input_type -> loom.v1.GetNoteLinksRequest
-	44, // 45: loom.v1.NotesService.AssociateNote:input_type -> loom.v1.AssociateNoteRequest
-	46, // 46: loom.v1.NotesService.DissociateNote:input_type -> loom.v1.DissociateNoteRequest
-	48, // 47: loom.v1.NotesService.ListNoteAssociations:input_type -> loom.v1.ListNoteAssociationsRequest
-	51, // 48: loom.v1.NotesService.ImportMarkdown:input_type -> loom.v1.ImportMarkdownRequest
-	53, // 49: loom.v1.NotesService.ExportMarkdown:input_type -> loom.v1.ExportMarkdownRequest
-	2,  // 50: loom.v1.WorkspaceService.GetInstallation:output_type -> loom.v1.GetInstallationResponse
-	6,  // 51: loom.v1.WorkspaceService.PutRecord:output_type -> loom.v1.PutRecordResponse
-	8,  // 52: loom.v1.WorkspaceService.GetRecord:output_type -> loom.v1.GetRecordResponse
-	10, // 53: loom.v1.WorkspaceService.ListRecords:output_type -> loom.v1.ListRecordsResponse
-	12, // 54: loom.v1.WorkspaceService.DeleteRecord:output_type -> loom.v1.DeleteRecordResponse
-	14, // 55: loom.v1.WorkspaceService.GetRecordHistory:output_type -> loom.v1.GetRecordHistoryResponse
-	17, // 56: loom.v1.WorkspaceService.PutUIState:output_type -> loom.v1.PutUIStateResponse
-	19, // 57: loom.v1.WorkspaceService.ListUIState:output_type -> loom.v1.ListUIStateResponse
-	21, // 58: loom.v1.WorkspaceService.DeleteUIState:output_type -> loom.v1.DeleteUIStateResponse
-	23, // 59: loom.v1.WorkspaceService.ImportDesktopState:output_type -> loom.v1.ImportDesktopStateResponse
-	29, // 60: loom.v1.NotesService.SaveNote:output_type -> loom.v1.SaveNoteResponse
-	31, // 61: loom.v1.NotesService.GetNote:output_type -> loom.v1.GetNoteResponse
-	33, // 62: loom.v1.NotesService.ListNotes:output_type -> loom.v1.ListNotesResponse
-	35, // 63: loom.v1.NotesService.DeleteNote:output_type -> loom.v1.DeleteNoteResponse
-	37, // 64: loom.v1.NotesService.RestoreNote:output_type -> loom.v1.RestoreNoteResponse
-	39, // 65: loom.v1.NotesService.GetNoteHistory:output_type -> loom.v1.GetNoteHistoryResponse
-	41, // 66: loom.v1.NotesService.SearchNotes:output_type -> loom.v1.SearchNotesResponse
-	43, // 67: loom.v1.NotesService.GetNoteLinks:output_type -> loom.v1.GetNoteLinksResponse
-	45, // 68: loom.v1.NotesService.AssociateNote:output_type -> loom.v1.AssociateNoteResponse
-	47, // 69: loom.v1.NotesService.DissociateNote:output_type -> loom.v1.DissociateNoteResponse
-	49, // 70: loom.v1.NotesService.ListNoteAssociations:output_type -> loom.v1.ListNoteAssociationsResponse
-	52, // 71: loom.v1.NotesService.ImportMarkdown:output_type -> loom.v1.ImportMarkdownResponse
-	54, // 72: loom.v1.NotesService.ExportMarkdown:output_type -> loom.v1.ExportMarkdownResponse
-	50, // [50:73] is the sub-list for method output_type
-	27, // [27:50] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	51, // 12: loom.v1.ImportDesktopStateRequest.markdown:type_name -> loom.v1.ImportMarkdownRequest
+	57, // 13: loom.v1.ImportDesktopStateResponse.counts:type_name -> loom.v1.ImportDesktopStateResponse.CountsEntry
+	52, // 14: loom.v1.ImportDesktopStateResponse.markdown:type_name -> loom.v1.ImportMarkdownResponse
+	24, // 15: loom.v1.SaveNoteResponse.note:type_name -> loom.v1.Note
+	24, // 16: loom.v1.GetNoteResponse.note:type_name -> loom.v1.Note
+	24, // 17: loom.v1.ListNotesResponse.notes:type_name -> loom.v1.Note
+	24, // 18: loom.v1.DeleteNoteResponse.note:type_name -> loom.v1.Note
+	24, // 19: loom.v1.RestoreNoteResponse.note:type_name -> loom.v1.Note
+	25, // 20: loom.v1.GetNoteHistoryResponse.versions:type_name -> loom.v1.NoteVersion
+	24, // 21: loom.v1.SearchNotesResponse.notes:type_name -> loom.v1.Note
+	26, // 22: loom.v1.GetNoteLinksResponse.outgoing:type_name -> loom.v1.NoteLink
+	26, // 23: loom.v1.GetNoteLinksResponse.backlinks:type_name -> loom.v1.NoteLink
+	27, // 24: loom.v1.AssociateNoteRequest.association:type_name -> loom.v1.NoteAssociation
+	27, // 25: loom.v1.ListNoteAssociationsResponse.associations:type_name -> loom.v1.NoteAssociation
+	50, // 26: loom.v1.ImportMarkdownRequest.files:type_name -> loom.v1.MarkdownFile
+	58, // 27: loom.v1.ImportMarkdownResponse.counts:type_name -> loom.v1.ImportMarkdownResponse.CountsEntry
+	50, // 28: loom.v1.ExportMarkdownResponse.files:type_name -> loom.v1.MarkdownFile
+	1,  // 29: loom.v1.WorkspaceService.GetInstallation:input_type -> loom.v1.GetInstallationRequest
+	5,  // 30: loom.v1.WorkspaceService.PutRecord:input_type -> loom.v1.PutRecordRequest
+	7,  // 31: loom.v1.WorkspaceService.GetRecord:input_type -> loom.v1.GetRecordRequest
+	9,  // 32: loom.v1.WorkspaceService.ListRecords:input_type -> loom.v1.ListRecordsRequest
+	11, // 33: loom.v1.WorkspaceService.DeleteRecord:input_type -> loom.v1.DeleteRecordRequest
+	13, // 34: loom.v1.WorkspaceService.GetRecordHistory:input_type -> loom.v1.GetRecordHistoryRequest
+	16, // 35: loom.v1.WorkspaceService.PutUIState:input_type -> loom.v1.PutUIStateRequest
+	18, // 36: loom.v1.WorkspaceService.ListUIState:input_type -> loom.v1.ListUIStateRequest
+	20, // 37: loom.v1.WorkspaceService.DeleteUIState:input_type -> loom.v1.DeleteUIStateRequest
+	22, // 38: loom.v1.WorkspaceService.ImportDesktopState:input_type -> loom.v1.ImportDesktopStateRequest
+	28, // 39: loom.v1.NotesService.SaveNote:input_type -> loom.v1.SaveNoteRequest
+	30, // 40: loom.v1.NotesService.GetNote:input_type -> loom.v1.GetNoteRequest
+	32, // 41: loom.v1.NotesService.ListNotes:input_type -> loom.v1.ListNotesRequest
+	34, // 42: loom.v1.NotesService.DeleteNote:input_type -> loom.v1.DeleteNoteRequest
+	36, // 43: loom.v1.NotesService.RestoreNote:input_type -> loom.v1.RestoreNoteRequest
+	38, // 44: loom.v1.NotesService.GetNoteHistory:input_type -> loom.v1.GetNoteHistoryRequest
+	40, // 45: loom.v1.NotesService.SearchNotes:input_type -> loom.v1.SearchNotesRequest
+	42, // 46: loom.v1.NotesService.GetNoteLinks:input_type -> loom.v1.GetNoteLinksRequest
+	44, // 47: loom.v1.NotesService.AssociateNote:input_type -> loom.v1.AssociateNoteRequest
+	46, // 48: loom.v1.NotesService.DissociateNote:input_type -> loom.v1.DissociateNoteRequest
+	48, // 49: loom.v1.NotesService.ListNoteAssociations:input_type -> loom.v1.ListNoteAssociationsRequest
+	51, // 50: loom.v1.NotesService.ImportMarkdown:input_type -> loom.v1.ImportMarkdownRequest
+	53, // 51: loom.v1.NotesService.ExportMarkdown:input_type -> loom.v1.ExportMarkdownRequest
+	2,  // 52: loom.v1.WorkspaceService.GetInstallation:output_type -> loom.v1.GetInstallationResponse
+	6,  // 53: loom.v1.WorkspaceService.PutRecord:output_type -> loom.v1.PutRecordResponse
+	8,  // 54: loom.v1.WorkspaceService.GetRecord:output_type -> loom.v1.GetRecordResponse
+	10, // 55: loom.v1.WorkspaceService.ListRecords:output_type -> loom.v1.ListRecordsResponse
+	12, // 56: loom.v1.WorkspaceService.DeleteRecord:output_type -> loom.v1.DeleteRecordResponse
+	14, // 57: loom.v1.WorkspaceService.GetRecordHistory:output_type -> loom.v1.GetRecordHistoryResponse
+	17, // 58: loom.v1.WorkspaceService.PutUIState:output_type -> loom.v1.PutUIStateResponse
+	19, // 59: loom.v1.WorkspaceService.ListUIState:output_type -> loom.v1.ListUIStateResponse
+	21, // 60: loom.v1.WorkspaceService.DeleteUIState:output_type -> loom.v1.DeleteUIStateResponse
+	23, // 61: loom.v1.WorkspaceService.ImportDesktopState:output_type -> loom.v1.ImportDesktopStateResponse
+	29, // 62: loom.v1.NotesService.SaveNote:output_type -> loom.v1.SaveNoteResponse
+	31, // 63: loom.v1.NotesService.GetNote:output_type -> loom.v1.GetNoteResponse
+	33, // 64: loom.v1.NotesService.ListNotes:output_type -> loom.v1.ListNotesResponse
+	35, // 65: loom.v1.NotesService.DeleteNote:output_type -> loom.v1.DeleteNoteResponse
+	37, // 66: loom.v1.NotesService.RestoreNote:output_type -> loom.v1.RestoreNoteResponse
+	39, // 67: loom.v1.NotesService.GetNoteHistory:output_type -> loom.v1.GetNoteHistoryResponse
+	41, // 68: loom.v1.NotesService.SearchNotes:output_type -> loom.v1.SearchNotesResponse
+	43, // 69: loom.v1.NotesService.GetNoteLinks:output_type -> loom.v1.GetNoteLinksResponse
+	45, // 70: loom.v1.NotesService.AssociateNote:output_type -> loom.v1.AssociateNoteResponse
+	47, // 71: loom.v1.NotesService.DissociateNote:output_type -> loom.v1.DissociateNoteResponse
+	49, // 72: loom.v1.NotesService.ListNoteAssociations:output_type -> loom.v1.ListNoteAssociationsResponse
+	52, // 73: loom.v1.NotesService.ImportMarkdown:output_type -> loom.v1.ImportMarkdownResponse
+	54, // 74: loom.v1.NotesService.ExportMarkdown:output_type -> loom.v1.ExportMarkdownResponse
+	52, // [52:75] is the sub-list for method output_type
+	29, // [29:52] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_loom_v1_workspace_proto_init() }

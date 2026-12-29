@@ -221,6 +221,10 @@ func (s *WorkspaceServiceImpl) DeleteUIState(ctx context.Context, req *loomv1.De
 	return &loomv1.DeleteUIStateResponse{}, nil
 }
 
+type atomicDesktopImporter interface {
+	ImportDesktopStateWithMarkdown(context.Context, map[string][]byte, map[string]string, string, []workspace.MarkdownFile, string) (*workspace.ImportResult, *workspace.ImportResult, error)
+}
+
 func (s *WorkspaceServiceImpl) ImportDesktopState(ctx context.Context, req *loomv1.ImportDesktopStateRequest) (*loomv1.ImportDesktopStateResponse, error) {
 	total := 0
 	files := make(map[string][]byte, len(req.GetFiles()))
@@ -231,18 +235,36 @@ func (s *WorkspaceServiceImpl) ImportDesktopState(ctx context.Context, req *loom
 	for k, v := range req.GetLocalStorage() {
 		total += len(k) + len(v)
 	}
+	markdown := req.GetMarkdown()
+	notes, noteBytes := markdownImportFiles(markdown)
+	total += noteBytes
 	if total > maxImportBytes {
 		return nil, status.Errorf(codes.InvalidArgument, "import is %d bytes; the limit is %d", total, maxImportBytes)
 	}
-	res, err := s.store.ImportDesktopState(ctx, files, req.GetLocalStorage())
+
+	var res, noteResult *workspace.ImportResult
+	var err error
+	if markdown == nil {
+		res, err = s.store.ImportDesktopState(ctx, files, req.GetLocalStorage())
+	} else {
+		importer, ok := s.store.(atomicDesktopImporter)
+		if !ok {
+			return nil, status.Error(codes.Unimplemented, "workspace store does not support atomic desktop and Markdown import")
+		}
+		res, noteResult, err = importer.ImportDesktopStateWithMarkdown(ctx, files, req.GetLocalStorage(), markdown.GetProjectId(), notes, markdown.GetAuthor())
+	}
 	if err != nil {
 		return nil, workspaceErr(err)
 	}
 	s.logger.Info("Imported Loom Desktop state", zap.Any("counts", res.Counts),
 		zap.Bool("already_imported", res.AlreadyImported), zap.String("sha256", res.SourceSHA256))
-	return &loomv1.ImportDesktopStateResponse{
+	out := &loomv1.ImportDesktopStateResponse{
 		Counts: countsToProto(res.Counts), AlreadyImported: res.AlreadyImported, SourceSha256: res.SourceSHA256,
-	}, nil
+	}
+	if noteResult != nil {
+		out.Markdown = markdownImportResponse(noteResult)
+	}
+	return out, nil
 }
 
 // ─── NotesService ───
@@ -394,7 +416,7 @@ func (s *NotesServiceImpl) ListNoteAssociations(ctx context.Context, req *loomv1
 	return out, nil
 }
 
-func (s *NotesServiceImpl) ImportMarkdown(ctx context.Context, req *loomv1.ImportMarkdownRequest) (*loomv1.ImportMarkdownResponse, error) {
+func markdownImportFiles(req *loomv1.ImportMarkdownRequest) ([]workspace.MarkdownFile, int) {
 	total := 0
 	files := make([]workspace.MarkdownFile, 0, len(req.GetFiles()))
 	for _, f := range req.GetFiles() {
@@ -404,6 +426,17 @@ func (s *NotesServiceImpl) ImportMarkdown(ctx context.Context, req *loomv1.Impor
 		}
 		files = append(files, workspace.MarkdownFile{Path: f.GetPath(), Markdown: f.GetMarkdown(), History: f.GetHistory()})
 	}
+	return files, total
+}
+
+func markdownImportResponse(res *workspace.ImportResult) *loomv1.ImportMarkdownResponse {
+	return &loomv1.ImportMarkdownResponse{
+		Counts: countsToProto(res.Counts), AlreadyImported: res.AlreadyImported, SourceSha256: res.SourceSHA256,
+	}
+}
+
+func (s *NotesServiceImpl) ImportMarkdown(ctx context.Context, req *loomv1.ImportMarkdownRequest) (*loomv1.ImportMarkdownResponse, error) {
+	files, total := markdownImportFiles(req)
 	if total > maxImportBytes {
 		return nil, status.Errorf(codes.InvalidArgument, "import is %d bytes; the limit is %d", total, maxImportBytes)
 	}
@@ -413,9 +446,7 @@ func (s *NotesServiceImpl) ImportMarkdown(ctx context.Context, req *loomv1.Impor
 	}
 	s.logger.Info("Imported Markdown notes", zap.String("project_id", req.GetProjectId()),
 		zap.Any("counts", res.Counts), zap.Bool("already_imported", res.AlreadyImported))
-	return &loomv1.ImportMarkdownResponse{
-		Counts: countsToProto(res.Counts), AlreadyImported: res.AlreadyImported, SourceSha256: res.SourceSHA256,
-	}, nil
+	return markdownImportResponse(res), nil
 }
 
 func (s *NotesServiceImpl) ExportMarkdown(ctx context.Context, req *loomv1.ExportMarkdownRequest) (*loomv1.ExportMarkdownResponse, error) {

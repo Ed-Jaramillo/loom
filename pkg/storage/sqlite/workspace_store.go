@@ -475,79 +475,110 @@ func (s *WorkspaceStore) ImportDesktopState(ctx context.Context, files map[strin
 		return nil, err
 	}
 	sum := desktopStateSHA(files, localStorage)
-	source := "desktop:" + sum
 	res := &workspace.ImportResult{Counts: map[string]int{}, SourceSHA256: sum}
 	err = withTx(ctx, s.db, func(tx *sql.Tx) error {
 		if err := ensureMergeTables(ctx, tx); err != nil {
 			return err
 		}
-		if counts, done, err := importedBefore(ctx, tx, source); err != nil || done {
-			res.Counts, res.AlreadyImported = counts, done
-			return err
-		}
-		for _, r := range parsed.Records {
-			r.Origin = "import:" + sum
-			cur, wrote, err := s.putRecordTx(ctx, tx, r, 0, "import:desktop", insertMissingRecord)
-			if err != nil {
-				return fmt.Errorf("%s %s: %w", r.Kind, r.ID, err)
-			}
-			switch {
-			case wrote:
-				res.Counts[r.Kind]++
-			case cur.DeletedAt != nil:
-				res.Counts[r.Kind+"_skipped_deleted"]++
-			case sameRecordContent(cur, r):
-				res.Counts[r.Kind+"_unchanged"]++
-			default:
-				res.Counts[r.Kind+"_skipped_existing"]++
-			}
-		}
-		now := s.ts()
-		for _, u := range parsed.UIState {
-			result, err := tx.ExecContext(ctx, `INSERT INTO ui_state(scope, key, value_json, updated_at) VALUES (?,?,?,?)
-				ON CONFLICT(scope, key) DO NOTHING`, u.Scope, u.Key, u.ValueJSON, now)
-			if err != nil {
-				return err
-			}
-			n, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				res.Counts["ui_state_skipped_existing"]++
-			} else {
-				res.Counts["ui_state"]++
-			}
-		}
-		if parsed.InstallID != "" {
-			var existing string
-			err := tx.QueryRowContext(ctx, `SELECT value FROM installation WHERE key = 'install_id'`).Scan(&existing)
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				if _, err := tx.ExecContext(ctx, `INSERT INTO installation(key, value, updated_at) VALUES ('install_id', ?, ?), ('created_at', ?, ?)
-					ON CONFLICT(key) DO NOTHING`, parsed.InstallID, now, now, now); err != nil {
-					return err
-				}
-				res.Counts["install_id"] = 1
-			case err != nil:
-				return err
-			case existing != parsed.InstallID:
-				if _, err := tx.ExecContext(ctx, `INSERT INTO installation(key, value, updated_at) VALUES ('desktop_install_id', ?, ?)
-					ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, parsed.InstallID, now); err != nil {
-					return err
-				}
-				res.Counts["desktop_install_id"] = 1
-			}
-		}
-		names := make([]string, 0, len(files))
-		for n := range files {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		return recordImport(ctx, tx, source, strings.Join(names, ","), sum, res.Counts)
+		return s.importDesktopStateTx(ctx, tx, files, parsed, res)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+func (s *WorkspaceStore) importDesktopStateTx(ctx context.Context, tx *sql.Tx, files map[string][]byte, parsed *workspace.DesktopState, res *workspace.ImportResult) error {
+	sum := res.SourceSHA256
+	source := "desktop:" + sum
+	if counts, done, err := importedBefore(ctx, tx, source); err != nil || done {
+		res.Counts, res.AlreadyImported = counts, done
+		return err
+	}
+	for _, r := range parsed.Records {
+		r.Origin = "import:" + sum
+		cur, wrote, err := s.putRecordTx(ctx, tx, r, 0, "import:desktop", insertMissingRecord)
+		if err != nil {
+			return fmt.Errorf("%s %s: %w", r.Kind, r.ID, err)
+		}
+		switch {
+		case wrote:
+			res.Counts[r.Kind]++
+		case cur.DeletedAt != nil:
+			res.Counts[r.Kind+"_skipped_deleted"]++
+		case sameRecordContent(cur, r):
+			res.Counts[r.Kind+"_unchanged"]++
+		default:
+			res.Counts[r.Kind+"_skipped_existing"]++
+		}
+	}
+	now := s.ts()
+	for _, u := range parsed.UIState {
+		result, err := tx.ExecContext(ctx, `INSERT INTO ui_state(scope, key, value_json, updated_at) VALUES (?,?,?,?)
+			ON CONFLICT(scope, key) DO NOTHING`, u.Scope, u.Key, u.ValueJSON, now)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			res.Counts["ui_state_skipped_existing"]++
+		} else {
+			res.Counts["ui_state"]++
+		}
+	}
+	if parsed.InstallID != "" {
+		var existing string
+		err := tx.QueryRowContext(ctx, `SELECT value FROM installation WHERE key = 'install_id'`).Scan(&existing)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if _, err := tx.ExecContext(ctx, `INSERT INTO installation(key, value, updated_at) VALUES ('install_id', ?, ?), ('created_at', ?, ?)
+				ON CONFLICT(key) DO NOTHING`, parsed.InstallID, now, now, now); err != nil {
+				return err
+			}
+			res.Counts["install_id"] = 1
+		case err != nil:
+			return err
+		case existing != parsed.InstallID:
+			if _, err := tx.ExecContext(ctx, `INSERT INTO installation(key, value, updated_at) VALUES ('desktop_install_id', ?, ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, parsed.InstallID, now); err != nil {
+				return err
+			}
+			res.Counts["desktop_install_id"] = 1
+		}
+	}
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return recordImport(ctx, tx, source, strings.Join(names, ","), sum, res.Counts)
+}
+
+// ImportDesktopStateWithMarkdown commits previously unimported desktop state
+// and Markdown notes together. The two existing import identities are retained.
+func (s *WorkspaceStore) ImportDesktopStateWithMarkdown(ctx context.Context, files map[string][]byte, localStorage map[string]string, projectID string, notes []workspace.MarkdownFile, author string) (*workspace.ImportResult, *workspace.ImportResult, error) {
+	ctx, end := s.span(ctx, "import_desktop_state_with_markdown")
+	defer end()
+	parsed, err := workspace.ParseDesktopState(files, localStorage)
+	if err != nil {
+		return nil, nil, err
+	}
+	desktop := &workspace.ImportResult{Counts: map[string]int{}, SourceSHA256: desktopStateSHA(files, localStorage)}
+	markdown := &workspace.ImportResult{Counts: map[string]int{}, SourceSHA256: markdownFilesSHA(projectID, notes)}
+	err = withTx(ctx, s.db, func(tx *sql.Tx) error {
+		if err := ensureMergeTables(ctx, tx); err != nil {
+			return err
+		}
+		if err := s.importDesktopStateTx(ctx, tx, files, parsed, desktop); err != nil {
+			return err
+		}
+		return s.importMarkdownTx(ctx, tx, projectID, notes, author, markdown)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return desktop, markdown, nil
 }

@@ -554,45 +554,50 @@ func (s *WorkspaceStore) ImportMarkdown(ctx context.Context, projectID string, f
 	ctx, end := s.span(ctx, "import_markdown")
 	defer end()
 	sum := markdownFilesSHA(projectID, files)
-	source := "markdown:" + sum
 	res := &workspace.ImportResult{Counts: map[string]int{}, SourceSHA256: sum}
 	err := withTx(ctx, s.db, func(tx *sql.Tx) error {
 		if err := ensureMergeTables(ctx, tx); err != nil {
 			return err
 		}
-		if counts, done, err := importedBefore(ctx, tx, source); err != nil || done {
-			res.Counts, res.AlreadyImported = counts, done
-			return err
-		}
-		sorted := append([]workspace.MarkdownFile(nil), files...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
-		for _, f := range sorted {
-			if workspace.NormalizeNotePath(f.Path) == "" {
-				return fmt.Errorf("%w: a file has no path", workspace.ErrInvalid)
-			}
-			for _, content := range append(append([]string(nil), f.History...), f.Markdown) {
-				_, created, added, err := s.saveNoteTx(ctx, tx, workspace.SaveNoteInput{
-					ProjectID: projectID, Path: f.Path, Markdown: content, Author: author, Origin: "import:" + sum,
-				})
-				if err != nil {
-					return fmt.Errorf("%s: %w", f.Path, err)
-				}
-				if created {
-					res.Counts["notes"]++
-				}
-				if added {
-					res.Counts["versions"]++
-				} else {
-					res.Counts["unchanged"]++
-				}
-			}
-		}
-		return recordImport(ctx, tx, source, fmt.Sprintf("%d files", len(files)), sum, res.Counts)
+		return s.importMarkdownTx(ctx, tx, projectID, files, author, res)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+func (s *WorkspaceStore) importMarkdownTx(ctx context.Context, tx *sql.Tx, projectID string, files []workspace.MarkdownFile, author string, res *workspace.ImportResult) error {
+	sum := res.SourceSHA256
+	source := "markdown:" + sum
+	if counts, done, err := importedBefore(ctx, tx, source); err != nil || done {
+		res.Counts, res.AlreadyImported = counts, done
+		return err
+	}
+	sorted := append([]workspace.MarkdownFile(nil), files...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	for _, f := range sorted {
+		if workspace.NormalizeNotePath(f.Path) == "" {
+			return fmt.Errorf("%w: a file has no path", workspace.ErrInvalid)
+		}
+		for _, content := range append(append([]string(nil), f.History...), f.Markdown) {
+			_, created, added, err := s.saveNoteTx(ctx, tx, workspace.SaveNoteInput{
+				ProjectID: projectID, Path: f.Path, Markdown: content, Author: author, Origin: "import:" + sum,
+			})
+			if err != nil {
+				return fmt.Errorf("%s: %w", f.Path, err)
+			}
+			if created {
+				res.Counts["notes"]++
+			}
+			if added {
+				res.Counts["versions"]++
+			} else {
+				res.Counts["unchanged"]++
+			}
+		}
+	}
+	return recordImport(ctx, tx, source, fmt.Sprintf("%d files", len(files)), sum, res.Counts)
 }
 
 // ExportMarkdown returns a project's live notes as Markdown files at their
