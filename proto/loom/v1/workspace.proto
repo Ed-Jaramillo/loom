@@ -305,6 +305,8 @@ message ImportDesktopStateRequest {
   map<string, string> files = 1;
   // The webview's localStorage, key to raw value.
   map<string, string> local_storage = 2;
+  // Optional Markdown import committed in the same transaction as desktop state.
+  ImportMarkdownRequest markdown = 3;
 }
 
 message ImportDesktopStateResponse {
@@ -313,6 +315,8 @@ message ImportDesktopStateResponse {
   // True when this exact content was imported before; nothing changed.
   bool already_imported = 2;
   string source_sha256 = 3;
+  // Present when the request included a Markdown import.
+  ImportMarkdownResponse markdown = 4;
 }
 
 // ─── Notes ───

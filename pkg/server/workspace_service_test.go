@@ -101,6 +101,37 @@ func TestWorkspaceService_ImportDesktopState(t *testing.T) {
 	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }
 
+func TestWorkspaceService_ImportDesktopStateWithMarkdownIsAtomic(t *testing.T) {
+	ws, ns, ctx := newWorkspaceServices(t)
+	req := &loomv1.ImportDesktopStateRequest{
+		Files: map[string]string{"work.json": `[{"id":"w1","title":"t","status":"active"}]`},
+		Markdown: &loomv1.ImportMarkdownRequest{
+			ProjectId: "p",
+			Files: []*loomv1.MarkdownFile{
+				{Path: "welcome.md", Markdown: "# Welcome"},
+				{Path: "", Markdown: "# Invalid"},
+			},
+		},
+	}
+	_, err := ws.ImportDesktopState(ctx, req)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = ws.GetRecord(ctx, &loomv1.GetRecordRequest{Kind: "work_item", Id: "w1"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	_, err = ns.GetNote(ctx, &loomv1.GetNoteRequest{ProjectId: "p", Path: "welcome.md"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+
+	req.Markdown.Files = req.Markdown.Files[:1]
+	res, err := ws.ImportDesktopState(ctx, req)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, res.GetCounts()["work_item"])
+	assert.EqualValues(t, 1, res.GetMarkdown().GetCounts()["notes"])
+
+	again, err := ws.ImportDesktopState(ctx, req)
+	require.NoError(t, err)
+	assert.True(t, again.GetAlreadyImported())
+	assert.True(t, again.GetMarkdown().GetAlreadyImported())
+}
+
 func TestNotesService_SaveLinksHistoryExport(t *testing.T) {
 	_, ns, ctx := newWorkspaceServices(t)
 	a, err := ns.SaveNote(ctx, &loomv1.SaveNoteRequest{ProjectId: "p", Path: "a", Markdown: "Links to [[b]].", Author: "user"})
