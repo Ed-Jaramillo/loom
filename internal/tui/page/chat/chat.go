@@ -429,6 +429,16 @@ func (p *chatPage) Update(msg tea.Msg) (util.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 		return p, tea.Batch(cmds...)
+	case pubsub.Event[[]message.Message]:
+		// A persisted history snapshot from the coordinator adapter: replace
+		// the visible list so stored messages the live stream missed render
+		// now instead of only after reopening the session.
+		if len(msg.Payload) > 0 && msg.Payload[0].SessionID == p.session.ID {
+			u, cmd := p.chat.Update(chat.HistorySnapshotMsg{Messages: msg.Payload})
+			p.chat = u.(chat.MessageListCmp)
+			cmds = append(cmds, cmd)
+		}
+		return p, tea.Batch(cmds...)
 	case pubsub.Event[message.Message],
 		anim.StepMsg,
 		spinner.TickMsg:

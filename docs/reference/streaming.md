@@ -136,6 +136,8 @@ message WeaveProgress {
   int64 tool_input_bytes = 23;        // Argument bytes received so far (when is_tool_input_stream)
   int32 tool_call_index = 24;         // The provider's stream index for the call (when is_tool_input_stream)
   string trace_id = 25;               // Trace ID of the turn (terminal COMPLETED / FAILED events only)
+  string message_id = 26;             // Latest persisted message identity at emission; terminal events name the final persisted message
+  int64 sequence = 27;                // Monotonic per-session sequence of that message (persisted message id)
 }
 ```
 
@@ -1193,12 +1195,14 @@ rpc SubscribeToSession(SubscribeToSessionRequest) returns (stream SessionUpdate)
 message SubscribeToSessionRequest {
     string session_id = 1; // Required: Session to monitor for updates
     string agent_id = 2;   // Optional: Agent ID to filter updates (empty = all agents in session)
+    int64 after_sequence = 3; // Optional replay cursor: send only messages with sequence greater than this
 }
 ```
 
 **Parameters**:
 - `session_id` (string) - **Required**. Session identifier to subscribe to.
 - `agent_id` (string) - **Optional**. 🚧 Agent ID filter is defined in the proto but not yet applied by the server implementation (all messages in the session are delivered regardless of this field).
+- `after_sequence` (int64) - **Optional**. Replay cursor: the last persisted message sequence the client has seen. Only messages with a greater sequence are sent. Zero (the default) sends the session's existing messages from the beginning.
 
 **Constraints**:
 - `session_id` must be a valid session ID
@@ -1225,6 +1229,8 @@ message NewMessageUpdate {
     int64 message_timestamp = 3;   // Message timestamp (Unix timestamp in seconds)
     string tool_name = 4;          // Optional: Tool name if this is a tool message
     CostInfo cost = 5;             // Optional: Cost information for LLM responses
+    string message_id = 6;         // Persisted message identity
+    int64 sequence = 7;            // Monotonic per-session sequence (persisted message id)
 }
 
 message SessionStatusUpdate {
@@ -1244,6 +1250,8 @@ Sent when a new message is added to the session conversation (e.g., from a sub-a
 - `content`: The message text
 - `message_timestamp`: When the message was created (Unix timestamp)
 - `tool_name`: 🚧 Defined in proto but not yet populated by the server implementation
+- `message_id`: The persisted message identity. Stable across reconnects and matching `GetConversationHistory`.
+- `sequence`: The monotonic per-session sequence for this message (the persisted message id). Pass the last seen sequence as `after_sequence` when reconnecting to replay only missed messages.
 - `cost`: 🚧 Defined in proto but not yet populated by the server implementation
 
 **Typical flow**:
@@ -1427,7 +1435,7 @@ time.AfterFunc(30*time.Second, func() {
 
 **Implementation note**:
 - Current implementation uses polling (500ms `time.Ticker`), not event-driven channels
-- Each tick loads all messages from the session store and sends new ones to the client
+- Each tick loads all messages from the session store and sends the ones after the client's sequence cursor (zero on a first connect)
 - No backpressure mechanism needed since updates are sent synchronously per tick
 
 ### Integration with Sub-Agents
@@ -1438,11 +1446,31 @@ Sub-agents receive messages via event-driven auto-delivery through the `MessageQ
 Sub-Agent Flow:                      Client Flow (SubscribeToSession):
 MessageQueue.Enqueue()               Ticker (every 500ms)
   |-> NotifyChannel                    |-> sessionStore.LoadMessages()
-  |   (agent receives via               |-> Compare with lastMessageCount
+  |   (agent receives via               |-> Compare with sequence cursor
   |    auto-delivery)                   |-> stream.Send(new updates)
 ```
 
 Sub-agents use event-driven `MessageQueue` delivery. `SubscribeToSession` uses polling-based message detection from the session store.
+
+### Recovery from Dropped Streams
+
+The persisted session is the source of truth; `WeaveProgress` and `SubscribeToSession` are live delivery on top of it. Every persisted message carries a stable `message_id` and a monotonic per-session `sequence` (the persisted message id).
+
+- **StreamWeave**: every `WeaveProgress` carries the `message_id`/`sequence` of the latest persisted message at emission. The terminal `COMPLETED`/`FAILED` event names the turn's final persisted message when one exists. A gap between the last seen sequence and the next one shows that messages were persisted without a live event. The server does not resume a `Weave` request mid-turn; a client recovers by reading `GetConversationHistory` for the session (the same view a restart renders), and can use `SubscribeToSession` for messages persisted after that.
+- **SubscribeToSession**: pass the last seen `sequence` as `after_sequence`. The server replays only persisted messages after it (zero replays from the beginning), then continues with new messages. Reconnecting at the last delivered sequence returns the missed messages once and no duplicates.
+- **Clients**: both the TUI and Tauriel reconcile the visible conversation with `GetConversationHistory` after a turn or a dropped stream, so persisted rows the live stream never carried render immediately instead of only after reopening the session.
+
+### Synthetic-Role Render Contract
+
+Loom persists internal wire-user rows under synthetic roles: `skill_body`, `hygiene_injection`, `empty_response_retry`, `synthesis_prompt`, and `lesson_reminder` (`agent.IsSyntheticWireUserRole`). The model receives them folded as user content, but they are not the human's turn.
+
+Across clients they follow one render contract:
+
+- They are **never rendered as a human user bubble** and **never as an assistant reply**.
+- Each renders as a **muted, labelled note** with its role's label: `Skill loaded`, `Hygiene retry requested`, `Retry requested`, `Synthesis requested`, `Lesson offered`.
+- They are **included in persisted history** (so a restart shows the same rows) and **do not advance the human-turn timestamp or cost attribution**.
+
+The TUI implements this in `internal/tui/components/chat/messages`; the Tauriel desktop client maps the same roles and labels in its chat-history mapper.
 
 ### Use Cases
 
@@ -1456,12 +1484,12 @@ Browser subscribes via HTTP/SSE, coordinator spawns 10 sub-agents, dashboard sho
 
 #### 3. Long-Running Workflows
 
-Coordinator kicks off 2-hour data analysis workflow. User closes CLI, opens new CLI session later, subscribes to same session, receives updates for new messages going forward (messages sent while disconnected are not replayed, but can be retrieved via `GetConversationHistory`).
+Coordinator kicks off 2-hour data analysis workflow. User closes CLI, opens a new CLI session later, and resubscribes with `after_sequence` set to the last message sequence it received. The subscription immediately replays the persisted messages sent while it was disconnected, then continues with new messages.
 
 ### Constraints
 
 - **Session must exist**: Returns `NOT_FOUND` if the session does not exist at subscription time
-- **No history replay**: Subscription starts from "now" (messages stored before subscription are not replayed)
+- **Replay cursor**: `after_sequence` replays persisted messages after that sequence; zero sends the session's existing messages from the beginning. Messages are sent once per sequence; a reconnect at the last seen sequence sends no duplicates.
 - **Single session**: Each subscription monitors one session (not multiple sessions)
 - **Polling-based**: Current implementation polls the session store every 500ms (not event-driven)
 

@@ -43,6 +43,13 @@ type SessionSelectedMsg = session.Session
 
 type SessionClearedMsg struct{}
 
+// HistorySnapshotMsg replaces the visible conversation with the persisted
+// session history the server returned. Used after a turn or a dropped stream
+// to show messages that were persisted without a separate live event.
+type HistorySnapshotMsg struct {
+	Messages []message.Message
+}
+
 type SelectionCopyMsg struct {
 	clickCount   int
 	endSelection bool
@@ -205,6 +212,9 @@ func (m *messageListCmp) Update(msg tea.Msg) (util.Model, tea.Cmd) {
 	case SessionClearedMsg:
 		m.session = session.Session{}
 		cmds = append(cmds, m.listCmp.SetItems([]list.Item{}))
+		return m, tea.Batch(cmds...)
+	case HistorySnapshotMsg:
+		cmds = append(cmds, m.replaceHistory(msg.Messages))
 		return m, tea.Batch(cmds...)
 
 	case pubsub.Event[message.Message]:
@@ -583,6 +593,24 @@ func (m *messageListCmp) SetSession(session session.Session) tea.Cmd {
 	// Convert messages to UI components
 	uiMessages := m.convertMessagesToUI(sessionMessages, toolResultMap)
 
+	return m.listCmp.SetItems(uiMessages)
+}
+
+// replaceHistory replaces the visible conversation with a persisted history
+// snapshot from the server. A live stream renders only the bubbles it carried;
+// this reconciles with stored messages (including intermediate assistant/tool
+// rows and synthetic notes) after a turn or a dropped stream. An empty or
+// other-session snapshot leaves the current view alone.
+func (m *messageListCmp) replaceHistory(sessionMessages []message.Message) tea.Cmd {
+	if m.session.ID == "" || len(sessionMessages) == 0 {
+		return nil
+	}
+	if sessionMessages[0].SessionID != m.session.ID {
+		return nil
+	}
+	m.lastUserMessageTime = sessionMessages[0].CreatedAt
+	toolResultMap := m.buildToolResultMap(sessionMessages)
+	uiMessages := m.convertMessagesToUI(sessionMessages, toolResultMap)
 	return m.listCmp.SetItems(uiMessages)
 }
 
