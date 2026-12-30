@@ -1454,7 +1454,7 @@ Sub-agents use event-driven `MessageQueue` delivery. `SubscribeToSession` uses p
 
 ### Recovery from Dropped Streams
 
-The persisted session is the source of truth; `WeaveProgress` and `SubscribeToSession` are live delivery on top of it. Every persisted message carries a stable `message_id` and a monotonic per-session `sequence` (the persisted message id).
+The persisted session is the source of truth; `WeaveProgress` and `SubscribeToSession` are live delivery on top of it. Every persisted message carries a stable `message_id` and a monotonic per-session `sequence` (the persisted message id). The sequence is monotonic but not contiguous; use the last observed value as the cursor rather than assuming the next value is `+1`.
 
 - **StreamWeave**: every `WeaveProgress` carries the `message_id`/`sequence` of the latest persisted message at emission. The terminal `COMPLETED`/`FAILED` event names the turn's final persisted message when one exists. A gap between the last seen sequence and the next one shows that messages were persisted without a live event. The server does not resume a `Weave` request mid-turn; a client recovers by reading `GetConversationHistory` for the session (the same view a restart renders), and can use `SubscribeToSession` for messages persisted after that.
 - **SubscribeToSession**: pass the last seen `sequence` as `after_sequence`. The server replays only persisted messages after it (zero replays from the beginning), then continues with new messages. Reconnecting at the last delivered sequence returns the missed messages once and no duplicates.
@@ -1519,7 +1519,8 @@ Coordinator kicks off 2-hour data analysis workflow. User closes CLI, opens a ne
 | **Cancellation** | Not supported | Context cancellation | Context cancellation |
 | **Observability** | Final result only | Stage-by-stage visibility | Sub-agent message visibility |
 | **First Response** | Blocks until done | <1ms (progress start) | <5ms (subscription setup) |
-| **Event Content** | Single result | Stage, progress %, tool name, HITL | Message role/content, status |
+| **Event Content** | Single result | Stage, progress %, tool name, HITL, latest persisted message identity/sequence | Message role/content, persisted message identity/sequence, status |
+| **Replay control** | None mid-call; reconcile via `GetConversationHistory` | None mid-call; reconcile via `GetConversationHistory` | `after_sequence` replay cursor |
 | **Session State** | Not tracked | Not tracked | 🚧 Proto-defined but status_change events not yet emitted |
 | **Multiple Agents** | Single agent | Single agent | Multiple sub-agents (coordinator + workers) |
 | **Workflow Pattern** | Request/response | Single-agent execution | Multi-agent delegation |
