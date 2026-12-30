@@ -252,3 +252,41 @@ func TestCoordinatorSubscriptionReusesPersistedIDsAndReconnectsFromCursor(t *tes
 		}
 	}
 }
+
+// A regular (non-coordinator) agent's dropped Weave stream must also have a
+// session subscription that reconnects from the last sequence carried by
+// WeaveProgress. This is the client-side cursor replay path for that stream.
+func TestRunStartsCursorSubscriptionForNonCoordinatorAgent(t *testing.T) {
+	srv := &recoveryServer{
+		streamProgress: []*loomv1.WeaveProgress{{
+			Stage:          loomv1.ExecutionStage_EXECUTION_STAGE_LLM_GENERATION,
+			PartialContent: "partial",
+			MessageId:      "11",
+			Sequence:       11,
+		}},
+		streamErr: status.Error(codes.Unavailable, "stream dropped"),
+		history:   []*loomv1.Message{{Id: "11", Role: "assistant", Content: "partial", Sequence: 11}},
+	}
+	ca, _ := setupRecoveryAdapter(t, srv)
+	ca.SetAgentID("regular-agent")
+
+	if _, err := ca.Run(context.Background(), "sess-1", "hello"); err == nil {
+		t.Fatal("Run succeeded, want the dropped-stream error")
+	}
+
+	deadline := time.After(6 * time.Second)
+	for {
+		reqs := srv.subscriptionRequests()
+		if len(reqs) > 0 && reqs[len(reqs)-1].GetAfterSequence() == 11 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("regular-agent session subscription did not send a cursor of 11; requests=%d", len(reqs))
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if got := ca.sessionSequence("sess-1"); got != 11 {
+		t.Errorf("cursor = %d, want 11 after WeaveProgress sequence", got)
+	}
+}

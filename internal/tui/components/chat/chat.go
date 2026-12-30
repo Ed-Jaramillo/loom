@@ -584,16 +584,7 @@ func (m *messageListCmp) SetSession(session session.Session) tea.Cmd {
 		return m.listCmp.SetItems([]list.Item{})
 	}
 
-	// Initialize with first message timestamp
-	m.lastUserMessageTime = sessionMessages[0].CreatedAt
-
-	// Build tool result map for efficient lookup
-	toolResultMap := m.buildToolResultMap(sessionMessages)
-
-	// Convert messages to UI components
-	uiMessages := m.convertMessagesToUI(sessionMessages, toolResultMap)
-
-	return m.listCmp.SetItems(uiMessages)
+	return m.renderHistory(sessionMessages)
 }
 
 // replaceHistory replaces the visible conversation with a persisted history
@@ -608,6 +599,14 @@ func (m *messageListCmp) replaceHistory(sessionMessages []message.Message) tea.C
 	if sessionMessages[0].SessionID != m.session.ID {
 		return nil
 	}
+	return m.renderHistory(sessionMessages)
+}
+
+// renderHistory renders a non-empty persisted history snapshot into the list.
+// SetSession and replaceHistory differ only in how they obtain and validate the
+// snapshot; the timestamp anchor, tool-result map, and component conversion
+// must stay identical so a live refresh matches a restart.
+func (m *messageListCmp) renderHistory(sessionMessages []message.Message) tea.Cmd {
 	m.lastUserMessageTime = sessionMessages[0].CreatedAt
 	toolResultMap := m.buildToolResultMap(sessionMessages)
 	uiMessages := m.convertMessagesToUI(sessionMessages, toolResultMap)

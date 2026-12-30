@@ -27,6 +27,7 @@ import (
 	"github.com/teradata-labs/loom/internal/message"
 	"github.com/teradata-labs/loom/internal/pubsub"
 	"github.com/teradata-labs/loom/internal/session"
+	agentcore "github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/metaagent"
 	"github.com/teradata-labs/loom/pkg/tui/client"
 )
@@ -99,18 +100,6 @@ func (c *CoordinatorAdapter) advanceSessionSequence(sessionID string, sequence i
 	}
 }
 
-// isSyntheticRole reports whether role is a Loom-internal synthetic wire-user
-// role. Such rows are persisted history, not the human's turn, and render as
-// muted notes (see internal/tui/components/chat/messages).
-func isSyntheticRole(role message.Role) bool {
-	switch role {
-	case message.SkillBody, message.HygieneInjection, message.EmptyResponseRetry, message.SynthesisPrompt, message.LessonReminder:
-		return true
-	default:
-		return false
-	}
-}
-
 // AgentResult represents the result of an agent run.
 type AgentResult struct {
 	SessionID string
@@ -154,72 +143,86 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 	c.agentCancelFunc[agentID] = cancel
 	c.sessionToAgent[sessionID] = agentID
 
-	// Start session subscription ONLY for coordinator agents
-	// This allows us to receive async responses from workflow sub-agents
-	// Regular agents don't need this as their responses come via StreamWeave
-	isCoordinator := strings.HasSuffix(strings.ToLower(agentID), "-coordinator")
-	if isCoordinator {
-		if _, exists := c.sessionSubscriptions[sessionID]; !exists {
-			subscribeCtx, subscribeCancel := context.WithCancel(context.Background()) // #nosec -- intentional: background worker goroutine that must outlive request context
-			c.sessionSubscriptions[sessionID] = subscribeCancel
+	// Start a session subscription for every agent. Coordinator agents need it
+	// for asynchronous sub-agent messages; every agent needs it as the cursor
+	// replay path when a Weave stream drops or misses persisted rows.
+	if _, exists := c.sessionSubscriptions[sessionID]; !exists {
+		subscribeCtx, subscribeCancel := context.WithCancel(context.Background()) // #nosec -- intentional: background worker goroutine that must outlive request context
+		c.sessionSubscriptions[sessionID] = subscribeCancel
 
-			// Start subscription in background goroutine. The subscription
-			// reconnects from the last persisted sequence it observed, so a
-			// dropped stream replays exactly the messages the TUI missed.
-			go func() {
-				for subscribeCtx.Err() == nil {
-					err := c.client.SubscribeToSessionFrom(subscribeCtx, sessionID, agentID, c.sessionSequence(sessionID), func(update *loomv1.SessionUpdate) {
-						newMsg := update.GetNewMessage()
-						if newMsg == nil {
-							return
-						}
-						// Advance for every delivered update, including roles the
-						// TUI does not add as new bubbles, so a reconnect never
-						// replays them.
-						c.advanceSessionSequence(sessionID, newMsg.GetSequence())
-
-						// The subscription only feeds the TUI new bubbles. User and
-						// tool rows already have live handling; assistant replies and
-						// synthetic notes (which must render as non-user notes) are
-						// added here. Prefer the persisted message identity so a
-						// later history snapshot deduplicates by identity, not text.
-						role := message.Role(newMsg.GetRole())
-						if role != message.Assistant && !isSyntheticRole(role) {
-							return
-						}
-						messageID := newMsg.GetMessageId()
-						if messageID == "" {
-							messageID = fmt.Sprintf("assistant-%d", time.Now().UnixNano())
-						}
-						msg := message.NewMessage(messageID, sessionID, role)
-						msg.AgentID = agentID
-						msg.CreatedAt = time.Now().Unix()
-						msg.AddPart(message.ContentText{Text: newMsg.GetContent()})
-						if c.events != nil {
-							c.events <- pubsub.Event[message.Message]{
-								Type:    pubsub.CreatedEvent,
-								Payload: msg,
-							}
-						}
-					})
-					if subscribeCtx.Err() != nil {
+		// Start subscription in background goroutine. The subscription
+		// reconnects from the last persisted sequence it observed, so a
+		// dropped stream replays exactly the messages the TUI missed.
+		go func() {
+			backoff := time.Second
+			for subscribeCtx.Err() == nil {
+				started := time.Now()
+				err := c.client.SubscribeToSessionFrom(subscribeCtx, sessionID, agentID, c.sessionSequence(sessionID), func(update *loomv1.SessionUpdate) {
+					newMsg := update.GetNewMessage()
+					if newMsg == nil {
 						return
 					}
-					if err != nil {
-						// Log error if it wasn't a cancellation
-						if f, errLog := os.OpenFile("/tmp/loom-subscription-debug.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); errLog == nil {
-							_, _ = fmt.Fprintf(f, "[%s] Subscription error for session %s: %v\n", time.Now().Format("15:04:05"), sessionID, err)
-							_ = f.Close()
+					// Advance for every delivered update, including roles the
+					// TUI does not add as new bubbles, so a reconnect never
+					// replays them.
+					c.advanceSessionSequence(sessionID, newMsg.GetSequence())
+
+					// The subscription only feeds the TUI new bubbles. User and
+					// tool rows already have live handling; assistant replies and
+					// synthetic notes (which must render as non-user notes) are
+					// added here. Prefer the persisted message identity so a
+					// later history snapshot deduplicates by identity, not text.
+					role := message.Role(newMsg.GetRole())
+					if role != message.Assistant && !agentcore.IsSyntheticWireUserRole(string(role)) {
+						return
+					}
+					// While this session's local Weave stream is in flight the
+					// live progress events own the visible bubbles; the
+					// history snapshot reconciles at the end. Advance the
+					// cursor but do not add a duplicate live bubble.
+					if !isCoordinatorAgent(agentID) && c.sessionBusy(sessionID, agentID) {
+						return
+					}
+					messageID := newMsg.GetMessageId()
+					if messageID == "" {
+						messageID = fmt.Sprintf("assistant-%d", time.Now().UnixNano())
+					}
+					msg := message.NewMessage(messageID, sessionID, role)
+					msg.AgentID = agentID
+					msg.CreatedAt = time.Now().Unix()
+					msg.AddPart(message.ContentText{Text: newMsg.GetContent()})
+					if c.events != nil {
+						c.events <- pubsub.Event[message.Message]{
+							Type:    pubsub.CreatedEvent,
+							Payload: msg,
 						}
 					}
-					select {
-					case <-subscribeCtx.Done():
-						return
-					case <-time.After(time.Second):
+				})
+				if subscribeCtx.Err() != nil {
+					return
+				}
+				if err != nil {
+					// Log error if it wasn't a cancellation
+					if f, errLog := os.OpenFile("/tmp/loom-subscription-debug.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); errLog == nil {
+						_, _ = fmt.Fprintf(f, "[%s] Subscription error for session %s: %v\n", time.Now().Format("15:04:05"), sessionID, err)
+						_ = f.Close()
 					}
 				}
-			}()
-		}
+				if err == nil || time.Since(started) > 30*time.Second {
+					backoff = time.Second
+				} else if backoff < 30*time.Second {
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
+				select {
+				case <-subscribeCtx.Done():
+					return
+				case <-time.After(backoff):
+				}
+			}
+		}()
 	}
 
 	c.mu.Unlock()
@@ -448,6 +451,25 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 	c.emitPersistedHistory(context.Background(), sessionID)
 
 	return &result, nil
+}
+
+// sessionBusy reports whether a local Run currently owns sessionID's stream.
+func (c *CoordinatorAdapter) sessionBusy(sessionID, agentID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if agentID != "" && c.busyAgents[agentID] {
+		return true
+	}
+	mapped := c.sessionToAgent[sessionID]
+	return mapped != "" && c.busyAgents[mapped]
+}
+
+// isCoordinatorAgent reports whether agentID is a workflow coordinator. Such
+// sessions keep delivering async sub-agent messages live during a local run;
+// regular agents suppress subscription bubbles while their own stream owns the
+// visible turn and reconcile from the snapshot at the end.
+func isCoordinatorAgent(agentID string) bool {
+	return strings.HasSuffix(strings.ToLower(agentID), "-coordinator")
 }
 
 // emitPersistedHistory loads the session's persisted messages and sends a
