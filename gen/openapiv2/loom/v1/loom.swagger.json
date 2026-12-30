@@ -2695,6 +2695,14 @@
             "in": "query",
             "required": false,
             "type": "string"
+          },
+          {
+            "name": "afterSequence",
+            "description": "Replay cursor: send only persisted messages whose sequence is greater\nthan this value. Zero (default) sends the session's existing messages\nfrom the beginning, matching the existing first-subscribe behavior.\nSequence is the global persisted message row id (messages.id), so it is\nmonotonic within the session but not contiguous; pass the last seen value.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "int64"
           }
         ],
         "tags": [
@@ -7891,6 +7899,11 @@
         "cost": {
           "$ref": "#/definitions/v1CostInfo",
           "title": "Cost for this message"
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64",
+          "description": "The global persisted message row id (messages.id). Monotonic within the\nsession but not contiguous (other sessions and folded rows consume ids)."
         }
       },
       "description": "Message represents a conversation message."
@@ -8064,6 +8077,14 @@
         "cost": {
           "$ref": "#/definitions/v1CostInfo",
           "title": "Optional: Cost information for LLM responses"
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Persisted message identity and its global persisted row id (messages.id).\nThe sequence is monotonic within the session but not contiguous."
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64"
         }
       },
       "description": "NewMessageUpdate indicates a new message was added to the conversation."
@@ -11676,6 +11697,15 @@
         "traceId": {
           "type": "string",
           "description": "Trace ID of the turn: the request's root span (server.StreamWeave), or\nthe agent's turn span when the server has no tracer. Set on the terminal\nCOMPLETED event and on the FAILED event sent before an error status;\nempty on intermediate events and when no tracer recorded the turn. A\njoiner of a de-duplicated request receives the original turn's ID."
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Latest persisted session message identity at the time this event was\nemitted. On COMPLETED/FAILED it identifies the turn's final persisted\nmessage when one exists. Token-stream events have no durable row for the\nin-flight assistant reply yet, so they identify the latest persisted row\n(user or intermediate); the final assistant row's identity arrives with\nthe terminal event. Clients pass sequence to SubscribeToSession as its\nreplay cursor after a dropped stream."
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64",
+          "description": "The global persisted message row id (messages.id) of the message\nidentified by message_id. Monotonic within the session but not contiguous\n(other sessions and folded rows consume ids), so pass the last observed\nvalue as a cursor; do not infer missed events from numeric gaps. Zero when\nno message has been persisted yet."
         }
       },
       "description": "WeaveProgress streams incremental updates during execution."
@@ -11785,6 +11815,15 @@
         "contextState": {
           "$ref": "#/definitions/v1ContextState",
           "title": "Context window state after this response"
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Persisted message identity of the final assistant message this response\nreports, when the row was stored. Empty when no message was persisted."
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64",
+          "description": "The global persisted message row id (messages.id) of the final assistant\nmessage. Monotonic within the session but not contiguous: other sessions\nand folded rows consume ids too. Zero when no message was persisted."
         }
       },
       "description": "WeaveResponse contains the execution result."

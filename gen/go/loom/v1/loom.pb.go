@@ -647,7 +647,14 @@ type WeaveResponse struct {
 	// Agent ID that handled this request
 	AgentId string `protobuf:"bytes,8,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	// Context window state after this response
-	ContextState  *ContextState `protobuf:"bytes,9,opt,name=context_state,json=contextState,proto3" json:"context_state,omitempty"`
+	ContextState *ContextState `protobuf:"bytes,9,opt,name=context_state,json=contextState,proto3" json:"context_state,omitempty"`
+	// Persisted message identity of the final assistant message this response
+	// reports, when the row was stored. Empty when no message was persisted.
+	MessageId string `protobuf:"bytes,10,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
+	// The global persisted message row id (messages.id) of the final assistant
+	// message. Monotonic within the session but not contiguous: other sessions
+	// and folded rows consume ids too. Zero when no message was persisted.
+	Sequence      int64 `protobuf:"varint,11,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -743,6 +750,20 @@ func (x *WeaveResponse) GetContextState() *ContextState {
 		return x.ContextState
 	}
 	return nil
+}
+
+func (x *WeaveResponse) GetMessageId() string {
+	if x != nil {
+		return x.MessageId
+	}
+	return ""
+}
+
+func (x *WeaveResponse) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
 }
 
 // WeaveProgress streams incremental updates during execution.
@@ -857,7 +878,21 @@ type WeaveProgress struct {
 	// COMPLETED event and on the FAILED event sent before an error status;
 	// empty on intermediate events and when no tracer recorded the turn. A
 	// joiner of a de-duplicated request receives the original turn's ID.
-	TraceId       string `protobuf:"bytes,25,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	TraceId string `protobuf:"bytes,25,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	// Latest persisted session message identity at the time this event was
+	// emitted. On COMPLETED/FAILED it identifies the turn's final persisted
+	// message when one exists. Token-stream events have no durable row for the
+	// in-flight assistant reply yet, so they identify the latest persisted row
+	// (user or intermediate); the final assistant row's identity arrives with
+	// the terminal event. Clients pass sequence to SubscribeToSession as its
+	// replay cursor after a dropped stream.
+	MessageId string `protobuf:"bytes,26,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
+	// The global persisted message row id (messages.id) of the message
+	// identified by message_id. Monotonic within the session but not contiguous
+	// (other sessions and folded rows consume ids), so pass the last observed
+	// value as a cursor; do not infer missed events from numeric gaps. Zero when
+	// no message has been persisted yet.
+	Sequence      int64 `protobuf:"varint,27,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1065,6 +1100,20 @@ func (x *WeaveProgress) GetTraceId() string {
 		return x.TraceId
 	}
 	return ""
+}
+
+func (x *WeaveProgress) GetMessageId() string {
+	if x != nil {
+		return x.MessageId
+	}
+	return ""
+}
+
+func (x *WeaveProgress) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
 }
 
 // HITLRequestInfo carries information about a human-in-the-loop request.
@@ -4758,7 +4807,13 @@ type SubscribeToSessionRequest struct {
 	// Session ID to subscribe to
 	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// Optional: Agent ID to filter updates (empty = all agents in session)
-	AgentId       string `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	AgentId string `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	// Replay cursor: send only persisted messages whose sequence is greater
+	// than this value. Zero (default) sends the session's existing messages
+	// from the beginning, matching the existing first-subscribe behavior.
+	// Sequence is the global persisted message row id (messages.id), so it is
+	// monotonic within the session but not contiguous; pass the last seen value.
+	AfterSequence int64 `protobuf:"varint,3,opt,name=after_sequence,json=afterSequence,proto3" json:"after_sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4805,6 +4860,13 @@ func (x *SubscribeToSessionRequest) GetAgentId() string {
 		return x.AgentId
 	}
 	return ""
+}
+
+func (x *SubscribeToSessionRequest) GetAfterSequence() int64 {
+	if x != nil {
+		return x.AfterSequence
+	}
+	return 0
 }
 
 // SessionUpdate represents a real-time update for a session.
@@ -4934,7 +4996,11 @@ type NewMessageUpdate struct {
 	// Optional: Tool name if this is a tool message
 	ToolName string `protobuf:"bytes,4,opt,name=tool_name,json=toolName,proto3" json:"tool_name,omitempty"`
 	// Optional: Cost information for LLM responses
-	Cost          *CostInfo `protobuf:"bytes,5,opt,name=cost,proto3" json:"cost,omitempty"`
+	Cost *CostInfo `protobuf:"bytes,5,opt,name=cost,proto3" json:"cost,omitempty"`
+	// Persisted message identity and its global persisted row id (messages.id).
+	// The sequence is monotonic within the session but not contiguous.
+	MessageId     string `protobuf:"bytes,6,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
+	Sequence      int64  `protobuf:"varint,7,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5002,6 +5068,20 @@ func (x *NewMessageUpdate) GetCost() *CostInfo {
 		return x.Cost
 	}
 	return nil
+}
+
+func (x *NewMessageUpdate) GetMessageId() string {
+	if x != nil {
+		return x.MessageId
+	}
+	return ""
+}
+
+func (x *NewMessageUpdate) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
 }
 
 // SessionStatusUpdate indicates session status changed.
@@ -5373,7 +5453,10 @@ type Message struct {
 	// Tool calls (if applicable)
 	ToolCalls []*ToolCall `protobuf:"bytes,5,rep,name=tool_calls,json=toolCalls,proto3" json:"tool_calls,omitempty"`
 	// Cost for this message
-	Cost          *CostInfo `protobuf:"bytes,6,opt,name=cost,proto3" json:"cost,omitempty"`
+	Cost *CostInfo `protobuf:"bytes,6,opt,name=cost,proto3" json:"cost,omitempty"`
+	// The global persisted message row id (messages.id). Monotonic within the
+	// session but not contiguous (other sessions and folded rows consume ids).
+	Sequence      int64 `protobuf:"varint,7,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5448,6 +5531,13 @@ func (x *Message) GetCost() *CostInfo {
 		return x.Cost
 	}
 	return nil
+}
+
+func (x *Message) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
 }
 
 // ToolCall represents a tool execution.
@@ -12587,7 +12677,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
 	"\fContextEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x87\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc2\x03\n" +
 	"\rWeaveResponse\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x120\n" +
 	"\x06result\x18\x02 \x01(\v2\x18.loom.v1.ExecutionResultR\x06result\x12\x1d\n" +
@@ -12598,7 +12688,11 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\bmetadata\x18\x06 \x01(\v2\x1a.loom.v1.ExecutionMetadataR\bmetadata\x12@\n" +
 	"\vcorrections\x18\a \x03(\v2\x1e.loom.v1.SelfCorrectionAttemptR\vcorrections\x12\x19\n" +
 	"\bagent_id\x18\b \x01(\tR\aagentId\x12:\n" +
-	"\rcontext_state\x18\t \x01(\v2\x15.loom.v1.ContextStateR\fcontextState\"\x8c\b\n" +
+	"\rcontext_state\x18\t \x01(\v2\x15.loom.v1.ContextStateR\fcontextState\x12\x1d\n" +
+	"\n" +
+	"message_id\x18\n" +
+	" \x01(\tR\tmessageId\x12\x1a\n" +
+	"\bsequence\x18\v \x01(\x03R\bsequence\"\xc7\b\n" +
 	"\rWeaveProgress\x12-\n" +
 	"\x05stage\x18\x01 \x01(\x0e2\x17.loom.v1.ExecutionStageR\x05stage\x12\x1a\n" +
 	"\bprogress\x18\x02 \x01(\x05R\bprogress\x12\x18\n" +
@@ -12630,7 +12724,10 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\x14is_tool_input_stream\x18\x16 \x01(\bR\x11isToolInputStream\x12(\n" +
 	"\x10tool_input_bytes\x18\x17 \x01(\x03R\x0etoolInputBytes\x12&\n" +
 	"\x0ftool_call_index\x18\x18 \x01(\x05R\rtoolCallIndex\x12\x19\n" +
-	"\btrace_id\x18\x19 \x01(\tR\atraceId\"\x8c\x03\n" +
+	"\btrace_id\x18\x19 \x01(\tR\atraceId\x12\x1d\n" +
+	"\n" +
+	"message_id\x18\x1a \x01(\tR\tmessageId\x12\x1a\n" +
+	"\bsequence\x18\x1b \x01(\x03R\bsequence\"\x8c\x03\n" +
 	"\x0fHITLRequestInfo\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1a\n" +
@@ -12948,11 +13045,12 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\vresult_json\x18\x03 \x01(\tR\n" +
 	"resultJson\"F\n" +
 	"\x1bResolveExecutionGapResponse\x12'\n" +
-	"\x03gap\x18\x01 \x01(\v2\x15.loom.v1.ExecutionGapR\x03gap\"U\n" +
+	"\x03gap\x18\x01 \x01(\v2\x15.loom.v1.ExecutionGapR\x03gap\"|\n" +
 	"\x19SubscribeToSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +
-	"\bagent_id\x18\x02 \x01(\tR\aagentId\"\xf9\x01\n" +
+	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12%\n" +
+	"\x0eafter_sequence\x18\x03 \x01(\x03R\rafterSequence\"\xf9\x01\n" +
 	"\rSessionUpdate\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +
@@ -12961,13 +13059,16 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\vnew_message\x18\x04 \x01(\v2\x19.loom.v1.NewMessageUpdateH\x00R\n" +
 	"newMessage\x12C\n" +
 	"\rstatus_change\x18\x05 \x01(\v2\x1c.loom.v1.SessionStatusUpdateH\x00R\fstatusChangeB\r\n" +
-	"\vupdate_type\"\xb1\x01\n" +
+	"\vupdate_type\"\xec\x01\n" +
 	"\x10NewMessageUpdate\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x18\n" +
 	"\acontent\x18\x02 \x01(\tR\acontent\x12+\n" +
 	"\x11message_timestamp\x18\x03 \x01(\x03R\x10messageTimestamp\x12\x1b\n" +
 	"\ttool_name\x18\x04 \x01(\tR\btoolName\x12%\n" +
-	"\x04cost\x18\x05 \x01(\v2\x11.loom.v1.CostInfoR\x04cost\"G\n" +
+	"\x04cost\x18\x05 \x01(\v2\x11.loom.v1.CostInfoR\x04cost\x12\x1d\n" +
+	"\n" +
+	"message_id\x18\x06 \x01(\tR\tmessageId\x12\x1a\n" +
+	"\bsequence\x18\a \x01(\x03R\bsequence\"G\n" +
 	"\x13SessionStatusUpdate\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"l\n" +
@@ -12996,7 +13097,7 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"turns_kept\x18\x04 \x01(\x05R\tturnsKept\x12#\n" +
 	"\rtokens_before\x18\x05 \x01(\x03R\ftokensBefore\x12!\n" +
 	"\ftokens_after\x18\x06 \x01(\x03R\vtokensAfter\x12'\n" +
-	"\x0fsummary_version\x18\a \x01(\x05R\x0esummaryVersion\"\xbe\x01\n" +
+	"\x0fsummary_version\x18\a \x01(\x05R\x0esummaryVersion\"\xda\x01\n" +
 	"\aMessage\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04role\x18\x02 \x01(\tR\x04role\x12\x18\n" +
@@ -13004,7 +13105,8 @@ const file_loom_v1_loom_proto_rawDesc = "" +
 	"\ttimestamp\x18\x04 \x01(\x03R\ttimestamp\x120\n" +
 	"\n" +
 	"tool_calls\x18\x05 \x03(\v2\x11.loom.v1.ToolCallR\ttoolCalls\x12%\n" +
-	"\x04cost\x18\x06 \x01(\v2\x11.loom.v1.CostInfoR\x04cost\"\xad\x01\n" +
+	"\x04cost\x18\x06 \x01(\v2\x11.loom.v1.CostInfoR\x04cost\x12\x1a\n" +
+	"\bsequence\x18\a \x01(\x03R\bsequence\"\xad\x01\n" +
 	"\bToolCall\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
 	"\targs_json\x18\x02 \x01(\tR\bargsJson\x12\x1f\n" +

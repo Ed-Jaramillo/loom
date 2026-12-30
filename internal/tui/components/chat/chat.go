@@ -43,6 +43,13 @@ type SessionSelectedMsg = session.Session
 
 type SessionClearedMsg struct{}
 
+// HistorySnapshotMsg replaces the visible conversation with the persisted
+// session history the server returned. Used after a turn or a dropped stream
+// to show messages that were persisted without a separate live event.
+type HistorySnapshotMsg struct {
+	Messages []message.Message
+}
+
 type SelectionCopyMsg struct {
 	clickCount   int
 	endSelection bool
@@ -205,6 +212,9 @@ func (m *messageListCmp) Update(msg tea.Msg) (util.Model, tea.Cmd) {
 	case SessionClearedMsg:
 		m.session = session.Session{}
 		cmds = append(cmds, m.listCmp.SetItems([]list.Item{}))
+		return m, tea.Batch(cmds...)
+	case HistorySnapshotMsg:
+		cmds = append(cmds, m.replaceHistory(msg.Messages))
 		return m, tea.Batch(cmds...)
 
 	case pubsub.Event[message.Message]:
@@ -574,15 +584,32 @@ func (m *messageListCmp) SetSession(session session.Session) tea.Cmd {
 		return m.listCmp.SetItems([]list.Item{})
 	}
 
-	// Initialize with first message timestamp
+	return m.renderHistory(sessionMessages)
+}
+
+// replaceHistory replaces the visible conversation with a persisted history
+// snapshot from the server. A live stream renders only the bubbles it carried;
+// this reconciles with stored messages (including intermediate assistant/tool
+// rows and synthetic notes) after a turn or a dropped stream. An empty or
+// other-session snapshot leaves the current view alone.
+func (m *messageListCmp) replaceHistory(sessionMessages []message.Message) tea.Cmd {
+	if m.session.ID == "" || len(sessionMessages) == 0 {
+		return nil
+	}
+	if sessionMessages[0].SessionID != m.session.ID {
+		return nil
+	}
+	return m.renderHistory(sessionMessages)
+}
+
+// renderHistory renders a non-empty persisted history snapshot into the list.
+// SetSession and replaceHistory differ only in how they obtain and validate the
+// snapshot; the timestamp anchor, tool-result map, and component conversion
+// must stay identical so a live refresh matches a restart.
+func (m *messageListCmp) renderHistory(sessionMessages []message.Message) tea.Cmd {
 	m.lastUserMessageTime = sessionMessages[0].CreatedAt
-
-	// Build tool result map for efficient lookup
 	toolResultMap := m.buildToolResultMap(sessionMessages)
-
-	// Convert messages to UI components
 	uiMessages := m.convertMessagesToUI(sessionMessages, toolResultMap)
-
 	return m.listCmp.SetItems(uiMessages)
 }
 

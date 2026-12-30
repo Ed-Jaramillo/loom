@@ -27,6 +27,7 @@ import (
 	"github.com/teradata-labs/loom/internal/message"
 	"github.com/teradata-labs/loom/internal/pubsub"
 	"github.com/teradata-labs/loom/internal/session"
+	agentcore "github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/metaagent"
 	"github.com/teradata-labs/loom/pkg/tui/client"
 )
@@ -52,6 +53,7 @@ type CoordinatorAdapter struct {
 	sessionToAgent       map[string]string              // Map session ID to agent ID
 	sessionSubscriptions map[string]context.CancelFunc  // Track active session subscriptions
 	sessionAccum         map[string]*sessionAccumulator // Cumulative cost/token data per session
+	sessionCursor        map[string]int64               // Last persisted message sequence observed per session
 }
 
 // NewCoordinatorAdapter creates a new coordinator adapter.
@@ -64,6 +66,7 @@ func NewCoordinatorAdapter(c *client.Client, events chan<- tea.Msg) *Coordinator
 		sessionToAgent:       make(map[string]string),
 		sessionSubscriptions: make(map[string]context.CancelFunc),
 		sessionAccum:         make(map[string]*sessionAccumulator),
+		sessionCursor:        make(map[string]int64),
 	}
 }
 
@@ -75,6 +78,26 @@ func (c *CoordinatorAdapter) SetAgentID(agentID string) {
 // GetAgentID returns the current agent ID.
 func (c *CoordinatorAdapter) GetAgentID() string {
 	return c.agentID
+}
+
+// sessionSequence returns the last persisted message sequence this adapter has
+// observed for sessionID.
+func (c *CoordinatorAdapter) sessionSequence(sessionID string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionCursor[sessionID]
+}
+
+// advanceSessionSequence records a persisted message sequence for sessionID.
+func (c *CoordinatorAdapter) advanceSessionSequence(sessionID string, sequence int64) {
+	if sessionID == "" || sequence <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sequence > c.sessionCursor[sessionID] {
+		c.sessionCursor[sessionID] = sequence
+	}
 }
 
 // AgentResult represents the result of an agent run.
@@ -120,47 +143,87 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 	c.agentCancelFunc[agentID] = cancel
 	c.sessionToAgent[sessionID] = agentID
 
-	// Start session subscription ONLY for coordinator agents
-	// This allows us to receive async responses from workflow sub-agents
-	// Regular agents don't need this as their responses come via StreamWeave
-	isCoordinator := strings.HasSuffix(strings.ToLower(agentID), "-coordinator")
-	if isCoordinator {
-		if _, exists := c.sessionSubscriptions[sessionID]; !exists {
-			subscribeCtx, subscribeCancel := context.WithCancel(context.Background()) // #nosec -- intentional: background worker goroutine that must outlive request context
-			c.sessionSubscriptions[sessionID] = subscribeCancel
+	// Start a session subscription for every agent. Coordinator agents need it
+	// for asynchronous sub-agent messages; every agent needs it as the cursor
+	// replay path when a Weave stream drops or misses persisted rows.
+	if _, exists := c.sessionSubscriptions[sessionID]; !exists {
+		subscribeCtx, subscribeCancel := context.WithCancel(context.Background()) // #nosec -- intentional: background worker goroutine that must outlive request context
+		c.sessionSubscriptions[sessionID] = subscribeCancel
 
-			// Start subscription in background goroutine
-			go func() {
-				err := c.client.SubscribeToSession(subscribeCtx, sessionID, agentID, func(update *loomv1.SessionUpdate) {
-					// Only process assistant messages (skip user/tool messages already shown)
-					if newMsg := update.GetNewMessage(); newMsg != nil && newMsg.Role == "assistant" {
-						// Generate message ID for this async response
-						messageID := fmt.Sprintf("assistant-%d", time.Now().UnixNano())
-
-						// Create message using the internal message format
-						msg := message.NewMessage(messageID, sessionID, message.Assistant)
-						msg.AgentID = agentID
-						msg.CreatedAt = time.Now().Unix()
-						msg.AddPart(message.ContentText{Text: newMsg.Content})
-
-						// Send as a new message event to TUI
-						if c.events != nil {
-							c.events <- pubsub.Event[message.Message]{
-								Type:    pubsub.CreatedEvent,
-								Payload: msg,
-							}
+		// Start subscription in background goroutine. The subscription
+		// reconnects from the last persisted sequence it observed, so a
+		// dropped stream replays exactly the messages the TUI missed.
+		go func() {
+			backoff := time.Second
+			for subscribeCtx.Err() == nil {
+				started := time.Now()
+				err := c.client.SubscribeToSessionFrom(subscribeCtx, sessionID, agentID, c.sessionSequence(sessionID), func(update *loomv1.SessionUpdate) {
+					newMsg := update.GetNewMessage()
+					if newMsg == nil {
+						return
+					}
+					// The subscription only feeds the TUI new bubbles. User and
+					// tool rows already have live handling; assistant replies and
+					// synthetic notes (which must render as non-user notes) are
+					// added here. Prefer the persisted message identity so a
+					// later history snapshot deduplicates by identity, not text.
+					role := message.Role(newMsg.GetRole())
+					if role != message.Assistant && !agentcore.IsSyntheticWireUserRole(string(role)) {
+						// Not rendered as a subscription bubble. Advance for these
+						// roles so a reconnect does not replay rows the snapshot
+						// will render anyway.
+						c.advanceSessionSequence(sessionID, newMsg.GetSequence())
+						return
+					}
+					// While this session's local Weave stream is in flight the
+					// live progress events own the visible bubbles; the
+					// history snapshot reconciles at the end. Leave the cursor
+					// behind until the snapshot succeeds, so a failed snapshot
+					// still replays these rows on reconnect.
+					if !isCoordinatorAgent(agentID) && c.sessionBusy(sessionID, agentID) {
+						return
+					}
+					messageID := newMsg.GetMessageId()
+					if messageID == "" {
+						messageID = fmt.Sprintf("assistant-%d", time.Now().UnixNano())
+					}
+					msg := message.NewMessage(messageID, sessionID, role)
+					msg.AgentID = agentID
+					msg.CreatedAt = time.Now().Unix()
+					msg.AddPart(message.ContentText{Text: newMsg.GetContent()})
+					if c.events != nil {
+						c.events <- pubsub.Event[message.Message]{
+							Type:    pubsub.CreatedEvent,
+							Payload: msg,
 						}
 					}
+					c.advanceSessionSequence(sessionID, newMsg.GetSequence())
 				})
-				if err != nil && subscribeCtx.Err() == nil {
+				if subscribeCtx.Err() != nil {
+					return
+				}
+				if err != nil {
 					// Log error if it wasn't a cancellation
 					if f, errLog := os.OpenFile("/tmp/loom-subscription-debug.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); errLog == nil {
 						_, _ = fmt.Fprintf(f, "[%s] Subscription error for session %s: %v\n", time.Now().Format("15:04:05"), sessionID, err)
 						_ = f.Close()
 					}
 				}
-			}()
-		}
+				if err == nil || time.Since(started) > 30*time.Second {
+					backoff = time.Second
+				} else if backoff < 30*time.Second {
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
+				select {
+				case <-subscribeCtx.Done():
+					return
+				case <-time.After(backoff):
+				}
+			}
+		}()
 	}
 
 	c.mu.Unlock()
@@ -194,6 +257,9 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 
 	// Stream the response
 	err := c.client.StreamWeave(runCtx, prompt, sessionID, agentID, func(progress *loomv1.WeaveProgress) {
+		if seq := progress.GetSequence(); seq > 0 {
+			c.advanceSessionSequence(sessionID, seq)
+		}
 		// Convert progress to message event for TUI
 		if c.events != nil {
 			// Track stage transitions to build history
@@ -312,19 +378,30 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 	if err != nil {
 		result.Error = err
 
+		// Reconcile against the persisted session first: a dropped stream can
+		// miss messages that were stored before or during the disconnect.
+		snapshotSent := c.emitPersistedHistory(context.Background(), sessionID)
+
 		// Emit a finished error message so the TUI displays something useful
 		// instead of silently showing nothing after many tool calls.
 		if c.events != nil {
-			errMsg := message.NewMessage(messageID, sessionID, message.Assistant)
+			errID := messageID
+			eventType := pubsub.UpdatedEvent
+			if firstMessage {
+				eventType = pubsub.CreatedEvent
+			}
+			if snapshotSent {
+				// The snapshot replaced the list, so the local live bubble is
+				// gone; append the error as its own message.
+				errID = messageID + "-error"
+				eventType = pubsub.CreatedEvent
+			}
+			errMsg := message.NewMessage(errID, sessionID, message.Assistant)
 			errMsg.AgentID = agentID
 			errMsg.CreatedAt = startTimestamp
 			errMsg.AddPart(message.ContentText{Text: fmt.Sprintf("Error: %v", err)})
 			errMsg.AddPart(message.FinishPart{Reason: message.FinishReasonError})
 
-			eventType := pubsub.UpdatedEvent
-			if firstMessage {
-				eventType = pubsub.CreatedEvent
-			}
 			c.events <- pubsub.Event[message.Message]{
 				Type:    eventType,
 				Payload: errMsg,
@@ -369,7 +446,74 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 		return &result, err
 	}
 
+	// Success: replace the live view with the persisted history the same way a
+	// TUI restart would, so messages persisted without a separate live event
+	// (intermediate assistant/tool rows, synthetic notes) are shown live too.
+	c.emitPersistedHistory(context.Background(), sessionID)
+
 	return &result, nil
+}
+
+// sessionBusy reports whether a local Run currently owns sessionID's stream.
+func (c *CoordinatorAdapter) sessionBusy(sessionID, agentID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionBusyLocked(sessionID, agentID)
+}
+
+// sessionBusyLocked is sessionBusy with c.mu held.
+func (c *CoordinatorAdapter) sessionBusyLocked(sessionID, agentID string) bool {
+	if agentID != "" && c.busyAgents[agentID] {
+		return true
+	}
+	mapped, exists := c.sessionToAgent[sessionID]
+	if !exists {
+		mapped = c.agentID
+	}
+	return c.busyAgents[mapped]
+}
+
+// isCoordinatorAgent reports whether agentID is a workflow coordinator. Such
+// sessions keep delivering async sub-agent messages live during a local run;
+// regular agents suppress subscription bubbles while their own stream owns the
+// visible turn and reconcile from the snapshot at the end.
+func isCoordinatorAgent(agentID string) bool {
+	return strings.HasSuffix(strings.ToLower(agentID), "-coordinator")
+}
+
+// emitPersistedHistory loads the session's persisted messages and sends a
+// history snapshot to the TUI. It returns true when a snapshot was delivered.
+func (c *CoordinatorAdapter) emitPersistedHistory(ctx context.Context, sessionID string) bool {
+	if c.client == nil || c.events == nil || sessionID == "" {
+		return false
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	history, err := c.client.GetConversationHistory(loadCtx, sessionID)
+	if err != nil {
+		return false // keep the live view; recovery remains best-effort
+	}
+	msgs := make([]message.Message, 0, len(history))
+	var maxSequence int64
+	for _, m := range history {
+		if seq := m.GetSequence(); seq > maxSequence {
+			maxSequence = seq
+		}
+		msgs = append(msgs, ProtoToMessage(m, sessionID))
+	}
+	event := pubsub.Event[[]message.Message]{
+		Type:    pubsub.UpdatedEvent,
+		Payload: msgs,
+	}
+	select {
+	case c.events <- event:
+		// The snapshot has replaced the visible list; only now is it safe to
+		// move the cursor past rows the subscription suppressed while busy.
+		c.advanceSessionSequence(sessionID, maxSequence)
+		return true
+	case <-time.After(5 * time.Second):
+		return false
+	}
 }
 
 // IsBusy returns true if the specified agent is processing.
@@ -387,15 +531,7 @@ func (c *CoordinatorAdapter) IsBusy(agentID string) bool {
 func (c *CoordinatorAdapter) IsSessionBusy(sessionID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	// Look up which agent owns this session
-	agentID, exists := c.sessionToAgent[sessionID]
-	if !exists {
-		// Session not tracked, check default agent
-		agentID = c.agentID
-	}
-
-	return c.busyAgents[agentID]
+	return c.sessionBusyLocked(sessionID, "")
 }
 
 // QueuedPrompts returns the number of queued prompts.
@@ -428,6 +564,23 @@ func (c *CoordinatorAdapter) CancelAll() {
 	for _, cancelFunc := range c.agentCancelFunc {
 		if cancelFunc != nil {
 			cancelFunc()
+		}
+	}
+}
+
+// StopSubscriptions cancels and forgets every session subscription. Call on
+// shutdown or when the owning session is closed.
+func (c *CoordinatorAdapter) StopSubscriptions() {
+	c.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(c.sessionSubscriptions))
+	for sessionID, cancel := range c.sessionSubscriptions {
+		delete(c.sessionSubscriptions, sessionID)
+		cancels = append(cancels, cancel)
+	}
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
 		}
 	}
 }

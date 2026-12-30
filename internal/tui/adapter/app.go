@@ -149,6 +149,7 @@ func (a *LoomApp) Shutdown() {
 	// Cancel any active coordination
 	if a.AgentCoordinator != nil {
 		a.AgentCoordinator.CancelAll()
+		a.AgentCoordinator.StopSubscriptions()
 	}
 
 	// Close gRPC client

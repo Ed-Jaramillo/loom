@@ -1390,7 +1390,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	}
 
 	// Convert response to proto format
-	return &loomv1.WeaveResponse{
+	response := &loomv1.WeaveResponse{
 		Text:         resp.Content,
 		SessionId:    sessionID,
 		TraceId:      resolveWeaveTraceID(span, resp),
@@ -1398,7 +1398,9 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		ContextState: contextState,
 		Cost:         buildWeaveCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
-	}, nil
+	}
+	applyResponseIdentityToWeaveResponse(response, resp)
+	return response, nil
 }
 
 // StreamWeave streams agent execution progress.
@@ -1625,6 +1627,10 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	// Stream progress events to client
 	var finalResult *agentResult
 	agentDone := false
+	// The server sends a terminal FAILED event after the agent's own failure
+	// event. Keep the latest persisted identity seen so that terminal event
+	// still tells a client where the stream's cursor ends.
+	var lastRef types.PersistedMessageRef
 
 	for !agentDone || progressChan != nil {
 		select {
@@ -1650,6 +1656,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 				TokenCount:     event.TokenCount,
 				TtftMs:         event.TTFT,
 			}
+			applyProgressIdentity(protoProgress, event)
 
 			// Include HITL request if present. The shared converter keeps this
 			// stream's card identical to Weave's, context_json included — an
@@ -1661,6 +1668,9 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 			// Include tool lifecycle fields if present
 			applyToolLifecycleFields(protoProgress, event)
 			applyToolInputStreamFields(protoProgress, event)
+			if event.Sequence > 0 {
+				lastRef = types.PersistedMessageRef{MessageID: event.MessageID, Sequence: event.Sequence}
+			}
 
 			// Send to client
 			if err := stream.Send(protoProgress); err != nil {
@@ -1688,19 +1698,20 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		// before we return the gRPC error. Without this, the client stream ends
 		// abruptly and the user sees zero content after many tool calls.
 		errContent := sanitizeUTF8(fmt.Sprintf("Agent execution failed: %v", finalResult.err))
-		failedProgress := &loomv1.WeaveProgress{
-			Stage:          loomv1.ExecutionStage_EXECUTION_STAGE_FAILED,
-			Progress:       100,
-			Message:        errContent,
-			Timestamp:      time.Now().Unix(),
-			PartialContent: errContent,
-			TraceId:        resolveWeaveTraceID(span, finalResult.resp),
-		}
+		message, partialContent := errContent, errContent
 		// Best-effort: if resp has partial content from synthesis fallback, include it
 		if finalResult.resp != nil && finalResult.resp.Content != "" {
-			failedProgress.PartialContent = sanitizeUTF8(finalResult.resp.Content)
-			failedProgress.Message = "Agent completed with errors"
+			partialContent = sanitizeUTF8(finalResult.resp.Content)
+			message = "Agent completed with errors"
 		}
+		failedProgress := newTerminalFailedProgress(
+			message,
+			partialContent,
+			resolveWeaveTraceID(span, finalResult.resp),
+			responseRef(finalResult.resp, lastRef),
+		)
+		// Best-effort: the returned error status is the authoritative failure;
+		// a send failure here already means the client cannot receive it.
 		_ = stream.Send(failedProgress)
 		return wrapAgentError(finalResult.err)
 	}
@@ -1736,6 +1747,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		Cost:           buildWeaveCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 		TraceId:        traceID,
 	}
+	applyResponseIdentityOrLast(completionProgress, resp, lastRef)
 
 	// Record the terminal result for idempotency joiners (D1 dedupe).
 	dedupeFinal = &loomv1.WeaveResponse{
@@ -1747,6 +1759,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		Cost:         completionProgress.Cost,
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
 	}
+	applyResponseIdentityToWeaveResponseOrLast(dedupeFinal, resp, lastRef)
 
 	return stream.Send(completionProgress)
 }
@@ -3996,10 +4009,7 @@ func (s *MultiAgentServer) GetConversationHistory(ctx context.Context, req *loom
 		return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
 	}
 
-	protoMessages := make([]*loomv1.Message, len(messages))
-	for i, msg := range messages {
-		protoMessages[i] = ConvertMessage(&msg)
-	}
+	protoMessages := convertMessages(messages)
 
 	return &loomv1.ConversationHistory{
 		SessionId: req.SessionId,
@@ -5487,8 +5497,86 @@ func (s *MultiAgentServer) SubscribeToSession(req *loomv1.SubscribeToSessionRequ
 		return status.Error(codes.NotFound, "session not found")
 	}
 
-	// Track the last message count we've seen
-	lastMessageCount := 0
+	// Cursor is the last persisted message sequence delivered to this
+	// subscriber. A reconnect passes its last seen sequence to replay only the
+	// messages it missed.
+	cursor := req.GetAfterSequence()
+	if cursor < 0 {
+		cursor = 0
+	}
+
+	poll := func() error {
+		messages, err := s.sessionStore.LoadMessages(ctx, req.SessionId)
+		if err != nil {
+			s.logger.Warn("Failed to load messages for subscription",
+				zap.String("session_id", req.SessionId),
+				zap.Error(err))
+			return nil
+		}
+
+		for _, msg := range messages {
+			seq := agent.MessageSequenceFromID(msg.ID)
+			if seq <= cursor {
+				continue
+			}
+			cursor = seq
+
+			if !isNewMessageUpdateRole(msg.Role) {
+				continue
+			}
+
+			// Determine agent ID: use message's agent_id if present, otherwise
+			// fall back to the session's agent_id, then the requested agent ID.
+			agentID := msg.AgentID
+			if agentID == "" {
+				s.mu.RLock()
+				for _, ag := range s.agents {
+					if sess, ok := ag.GetSession(req.SessionId); ok {
+						agentID = sess.AgentID
+						break
+					}
+				}
+				s.mu.RUnlock()
+			}
+			if agentID == "" {
+				agentID = req.AgentId
+			}
+
+			update := &loomv1.SessionUpdate{
+				SessionId: req.SessionId,
+				AgentId:   agentID,
+				Timestamp: msg.Timestamp.Unix(),
+				UpdateType: &loomv1.SessionUpdate_NewMessage{
+					NewMessage: &loomv1.NewMessageUpdate{
+						Role:             msg.Role,
+						Content:          sanitizeUTF8(msg.Content),
+						MessageTimestamp: msg.Timestamp.Unix(),
+						MessageId:        msg.ID,
+						Sequence:         seq,
+					},
+				},
+			}
+
+			if err := stream.Send(update); err != nil {
+				s.logger.Warn("Failed to send session update",
+					zap.String("session_id", req.SessionId),
+					zap.Error(err))
+				return err
+			}
+
+			s.logger.Debug("Sent session update",
+				zap.String("session_id", req.SessionId),
+				zap.String("role", msg.Role),
+				zap.Int64("sequence", seq))
+		}
+		return nil
+	}
+
+	// Replay immediately so a reconnecting client catches up without waiting
+	// for the first poll interval.
+	if err := poll(); err != nil {
+		return err
+	}
 
 	// Poll for new messages every 500ms (faster for better responsiveness)
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -5501,78 +5589,10 @@ func (s *MultiAgentServer) SubscribeToSession(req *loomv1.SubscribeToSessionRequ
 				zap.String("session_id", req.SessionId),
 				zap.Error(ctx.Err()))
 			return ctx.Err()
-
 		case <-ticker.C:
-			// Load all messages from database
-			messages, err := s.sessionStore.LoadMessages(ctx, req.SessionId)
-			if err != nil {
-				s.logger.Warn("Failed to load messages for subscription",
-					zap.String("session_id", req.SessionId),
-					zap.Error(err))
-				continue
+			if err := poll(); err != nil {
+				return err
 			}
-
-			// Check if we have new messages
-			if len(messages) <= lastMessageCount {
-				continue // No new messages
-			}
-
-			// Send updates for new messages only
-			for i := lastMessageCount; i < len(messages); i++ {
-				msg := messages[i]
-
-				// Determine agent ID: use message's agent_id if present, otherwise fall back to session's agent_id
-				agentID := msg.AgentID
-				if agentID == "" {
-					// Fallback: use session's agent_id for backward compatibility with old messages
-					s.mu.RLock()
-					for _, ag := range s.agents {
-						if sess, ok := ag.GetSession(req.SessionId); ok {
-							agentID = sess.AgentID
-							break
-						}
-					}
-					s.mu.RUnlock()
-				}
-				// If still empty, use the requested agent ID as last resort
-				if agentID == "" {
-					agentID = req.AgentId
-				}
-
-				// Create session update
-				update := &loomv1.SessionUpdate{
-					SessionId: req.SessionId,
-					AgentId:   agentID, // Use message's agent_id, or session's agent_id, or fallback to requested agent_id
-					Timestamp: msg.Timestamp.Unix(),
-				}
-
-				// Populate based on message role
-				if isNewMessageUpdateRole(msg.Role) {
-					update.UpdateType = &loomv1.SessionUpdate_NewMessage{
-						NewMessage: &loomv1.NewMessageUpdate{
-							Role:             msg.Role,
-							Content:          sanitizeUTF8(msg.Content),
-							MessageTimestamp: msg.Timestamp.Unix(),
-						},
-					}
-
-					// Send to client
-					if err := stream.Send(update); err != nil {
-						s.logger.Warn("Failed to send session update",
-							zap.String("session_id", req.SessionId),
-							zap.Error(err))
-						return err
-					}
-
-					s.logger.Debug("Sent session update",
-						zap.String("session_id", req.SessionId),
-						zap.String("role", msg.Role),
-						zap.Int("message_index", i))
-				}
-			}
-
-			// Update last message count
-			lastMessageCount = len(messages)
 		}
 	}
 }

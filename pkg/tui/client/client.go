@@ -274,9 +274,18 @@ func (c *Client) StreamWeave(ctx context.Context, query string, sessionID string
 // Returns a stream that receives updates when new messages arrive.
 // The updateFn is called for each session update.
 func (c *Client) SubscribeToSession(ctx context.Context, sessionID string, agentID string, updateFn func(*loomv1.SessionUpdate)) error {
+	return c.SubscribeToSessionFrom(ctx, sessionID, agentID, 0, updateFn)
+}
+
+// SubscribeToSessionFrom subscribes to session updates, replaying persisted
+// messages whose sequence is greater than afterSequence before streaming new
+// ones. Passing the last observed sequence on reconnect returns exactly the
+// messages missed while disconnected, without duplicates.
+func (c *Client) SubscribeToSessionFrom(ctx context.Context, sessionID string, agentID string, afterSequence int64, updateFn func(*loomv1.SessionUpdate)) error {
 	req := &loomv1.SubscribeToSessionRequest{
-		SessionId: sessionID,
-		AgentId:   agentID,
+		SessionId:     sessionID,
+		AgentId:       agentID,
+		AfterSequence: afterSequence,
 	}
 
 	stream, err := c.client.SubscribeToSession(ctx, req)

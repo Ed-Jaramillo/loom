@@ -86,6 +86,20 @@ func TestMessageCmp_SynthesisPrompt_RendersAsSyntheticNote(t *testing.T) {
 	}
 }
 
+func TestMessageCmp_LessonReminder_RendersAsSyntheticNote(t *testing.T) {
+	msg := newTestMessage(t, message.LessonReminder, "A previous tool batch failed; retry with a smaller query.")
+	cmp := NewMessageCmp(msg)
+	cmp.SetSize(80, 20)
+
+	out := cmp.View()
+	if !strings.Contains(out, "Lesson offered") {
+		t.Errorf("expected a lesson-offered label, got: %s", out)
+	}
+	if !strings.Contains(out, "retry with a smaller query") {
+		t.Errorf("expected the lesson content, got: %s", out)
+	}
+}
+
 // A synthetic note is never a focus target — unlike the user bubble and the
 // assistant content block, focusing it must not change its rendering.
 func TestMessageCmp_SkillBody_FocusHasNoEffect(t *testing.T) {
