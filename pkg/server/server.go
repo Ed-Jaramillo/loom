@@ -228,7 +228,7 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (_ *loomv1
 	}
 
 	// Convert response to proto format
-	return &loomv1.WeaveResponse{
+	response := &loomv1.WeaveResponse{
 		Text:         resp.Content,
 		SessionId:    sessionID,
 		TraceId:      resolveWeaveTraceID(span, resp),
@@ -236,9 +236,9 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (_ *loomv1
 		ContextState: contextState,
 		Cost:         buildWeaveCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
-		MessageId:    resp.MessageID,
-		Sequence:     resp.Sequence,
-	}, nil
+	}
+	applyResponseIdentityToWeaveResponse(response, resp)
+	return response, nil
 }
 
 // StreamWeave streams agent execution progress.
@@ -321,6 +321,9 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 	// Stream progress events to client
 	var finalResult *agentResult
 	agentDone := false
+	var lastMessageID string
+	var lastSequence int64
+	var lastStage loomv1.ExecutionStage
 
 	for !agentDone || progressChan != nil {
 		select {
@@ -345,9 +348,8 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 				IsTokenStream:  event.IsTokenStream,
 				TokenCount:     event.TokenCount,
 				TtftMs:         event.TTFT,
-				MessageId:      event.MessageID,
-				Sequence:       event.Sequence,
 			}
+			applyProgressIdentity(protoProgress, event)
 
 			// Include HITL request info if present
 			if event.HITLRequest != nil {
@@ -357,6 +359,10 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 			// Include tool lifecycle fields if present
 			applyToolLifecycleFields(protoProgress, event)
 			applyToolInputStreamFields(protoProgress, event)
+			if event.Sequence > 0 {
+				lastMessageID, lastSequence = event.MessageID, event.Sequence
+			}
+			lastStage = protoProgress.Stage
 
 			// Send to client
 			if err := stream.Send(protoProgress); err != nil {
@@ -385,6 +391,23 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		// Same status mapping as Weave and the multi-agent StreamWeave:
 		// cancellation, deadline, and provider capacity failures keep
 		// retryable codes instead of collapsing into Internal.
+		if lastStage != loomv1.ExecutionStage_EXECUTION_STAGE_FAILED {
+			// A failure that happened before the agent emitted its own failed
+			// event still gets a terminal FAILED event. Carry the last persisted
+			// identity so a client can use it as a cursor; the agent's own
+			// StageFailed event is already terminal when it was forwarded.
+			errContent := sanitizeUTF8(fmt.Sprintf("Agent execution failed: %v", finalResult.err))
+			failed := &loomv1.WeaveProgress{
+				Stage:          loomv1.ExecutionStage_EXECUTION_STAGE_FAILED,
+				Progress:       100,
+				Message:        errContent,
+				Timestamp:      time.Now().Unix(),
+				PartialContent: errContent,
+				TraceId:        resolveWeaveTraceID(span, finalResult.resp),
+			}
+			applyPersistedIdentity(failed, lastMessageID, lastSequence)
+			_ = stream.Send(failed)
+		}
 		return wrapAgentError(finalResult.err)
 	}
 
@@ -417,9 +440,8 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		ContextState:   contextState,
 		Cost:           buildWeaveCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
 		TraceId:        resolveWeaveTraceID(span, resp),
-		MessageId:      resp.MessageID,
-		Sequence:       resp.Sequence,
 	}
+	applyResponseIdentity(completionProgress, resp)
 
 	return stream.Send(completionProgress)
 }
@@ -660,13 +682,14 @@ func (s *Server) GetConversationHistory(ctx context.Context, req *loomv1.GetConv
 	// (harness state pinned for the turn's provider calls, never stored);
 	// history shows what the user and the assistant said.
 	messages := session.GetMessages()
-	protoMessages := make([]*loomv1.Message, 0, len(messages))
+	filtered := make([]agent.Message, 0, len(messages))
 	for i := range messages {
 		if agent.IsSystemReminder(messages[i]) {
 			continue
 		}
-		protoMessages = append(protoMessages, ConvertMessage(&messages[i]))
+		filtered = append(filtered, messages[i])
 	}
+	protoMessages := ConvertMessages(filtered)
 
 	return &loomv1.ConversationHistory{
 		SessionId: req.SessionId,
@@ -1590,13 +1613,23 @@ func convertSession(s *agent.Session, enrichFromArtifactDisk bool) *loomv1.Sessi
 
 // ConvertMessage converts an agent.Message to proto format.
 func ConvertMessage(m *agent.Message) *loomv1.Message {
-	return &loomv1.Message{
+	protoMessage := &loomv1.Message{
 		Id:        m.ID,
 		Role:      m.Role,
 		Content:   m.Content,
 		Timestamp: m.Timestamp.Unix(),
-		Sequence:  messageSequenceFromID(m.ID),
+		Sequence:  agent.MessageSequenceFromID(m.ID),
 	}
+	if len(m.ToolCalls) > 0 {
+		protoMessage.ToolCalls = make([]*loomv1.ToolCall, 0, len(m.ToolCalls))
+		for _, call := range m.ToolCalls {
+			protoMessage.ToolCalls = append(protoMessage.ToolCalls, &loomv1.ToolCall{
+				Name:     call.Name,
+				ArgsJson: toolArgsJSON(call.Input),
+			})
+		}
+	}
+	return protoMessage
 }
 
 // ConvertTool converts a shuttle.Tool to proto format with rich metadata.

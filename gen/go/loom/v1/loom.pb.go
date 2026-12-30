@@ -651,8 +651,9 @@ type WeaveResponse struct {
 	// Persisted message identity of the final assistant message this response
 	// reports, when the row was stored. Empty when no message was persisted.
 	MessageId string `protobuf:"bytes,10,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
-	// Monotonic per-session message sequence of the final assistant message
-	// (the persisted message id). Zero when no message was persisted.
+	// The global persisted message row id (messages.id) of the final assistant
+	// message. Monotonic within the session but not contiguous: other sessions
+	// and folded rows consume ids too. Zero when no message was persisted.
 	Sequence      int64 `protobuf:"varint,11,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -880,12 +881,17 @@ type WeaveProgress struct {
 	TraceId string `protobuf:"bytes,25,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
 	// Latest persisted session message identity at the time this event was
 	// emitted. On COMPLETED/FAILED it identifies the turn's final persisted
-	// message when one exists. Clients use sequence as the replay cursor for
-	// SubscribeToSession after a dropped stream.
+	// message when one exists. Token-stream events have no durable row for the
+	// in-flight assistant reply yet, so they identify the latest persisted row
+	// (user or intermediate); the final assistant row's identity arrives with
+	// the terminal event. Clients pass sequence to SubscribeToSession as its
+	// replay cursor after a dropped stream.
 	MessageId string `protobuf:"bytes,26,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
-	// Monotonic per-session sequence of the persisted message identified by
-	// message_id (the persisted message id). Zero when no message has been
-	// persisted yet.
+	// The global persisted message row id (messages.id) of the message
+	// identified by message_id. Monotonic within the session but not contiguous
+	// (other sessions and folded rows consume ids), so pass the last observed
+	// value as a cursor; do not infer missed events from numeric gaps. Zero when
+	// no message has been persisted yet.
 	Sequence      int64 `protobuf:"varint,27,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4805,6 +4811,8 @@ type SubscribeToSessionRequest struct {
 	// Replay cursor: send only persisted messages whose sequence is greater
 	// than this value. Zero (default) sends the session's existing messages
 	// from the beginning, matching the existing first-subscribe behavior.
+	// Sequence is the global persisted message row id (messages.id), so it is
+	// monotonic within the session but not contiguous; pass the last seen value.
 	AfterSequence int64 `protobuf:"varint,3,opt,name=after_sequence,json=afterSequence,proto3" json:"after_sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4989,7 +4997,8 @@ type NewMessageUpdate struct {
 	ToolName string `protobuf:"bytes,4,opt,name=tool_name,json=toolName,proto3" json:"tool_name,omitempty"`
 	// Optional: Cost information for LLM responses
 	Cost *CostInfo `protobuf:"bytes,5,opt,name=cost,proto3" json:"cost,omitempty"`
-	// Persisted message identity and its monotonic per-session sequence.
+	// Persisted message identity and its global persisted row id (messages.id).
+	// The sequence is monotonic within the session but not contiguous.
 	MessageId     string `protobuf:"bytes,6,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
 	Sequence      int64  `protobuf:"varint,7,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -5445,7 +5454,8 @@ type Message struct {
 	ToolCalls []*ToolCall `protobuf:"bytes,5,rep,name=tool_calls,json=toolCalls,proto3" json:"tool_calls,omitempty"`
 	// Cost for this message
 	Cost *CostInfo `protobuf:"bytes,6,opt,name=cost,proto3" json:"cost,omitempty"`
-	// Monotonic per-session message sequence (the persisted message id).
+	// The global persisted message row id (messages.id). Monotonic within the
+	// session but not contiguous (other sessions and folded rows consume ids).
 	Sequence      int64 `protobuf:"varint,7,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

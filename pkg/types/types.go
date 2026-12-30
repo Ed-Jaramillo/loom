@@ -703,6 +703,15 @@ type HITLRequestInfo struct {
 }
 
 // ProgressEvent represents a progress update during agent execution.
+// PersistedMessageRef names the persisted session message a live event or
+// response refers to: its stable message_id and the global persisted row id
+// (messages.id) used as the session cursor. The pair travels together through
+// progress events, responses and cursor bookkeeping.
+type PersistedMessageRef struct {
+	MessageID string
+	Sequence  int64
+}
+
 type ProgressEvent struct {
 	// Stage is the current execution stage
 	Stage ExecutionStage
@@ -815,11 +824,11 @@ type ProgressEvent struct {
 	// ToolCallID is a unique identifier correlating started/completed events for the same tool call
 	ToolCallID string
 
-	// MessageID and Sequence identify the latest persisted session message at
-	// the time the event was emitted. Token-stream events have no durable row of
-	// their own yet; the terminal server event names the final persisted message.
-	MessageID string
-	Sequence  int64
+	// PersistedMessageRef identifies the latest persisted session message at
+	// the time the event was emitted. Token-stream events carry the latest
+	// persisted row (the in-flight assistant reply has no durable row yet); the
+	// terminal event carries the turn's final persisted message.
+	PersistedMessageRef
 }
 
 // ProgressCallback is called when agent execution progress occurs.

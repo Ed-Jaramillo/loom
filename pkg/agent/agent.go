@@ -2478,7 +2478,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	}
 	if replyPersisted {
 		response.MessageID = reply.ID
-		response.Sequence = messageSequenceFromID(reply.ID)
+		response.Sequence = MessageSequenceFromID(reply.ID)
 	}
 	a.pruneFinishedTurn(ctx, session.ID, replyPersisted)
 
@@ -2561,32 +2561,31 @@ func setResponseTraceID(response *Response, span *observability.Span) {
 	response.Metadata["trace_id"] = span.TraceID
 }
 
-// lastPersistedMessageIdentity returns the highest numeric persisted message
-// id in session and its sequence. Messages without a database id are skipped.
+// lastPersistedMessageIdentity returns the most recently appended persisted
+// message id in session and its sequence. Session messages are appended in
+// persisted-id order, so scanning backwards finds the latest row without
+// walking the whole conversation on every progress event.
 func lastPersistedMessageIdentity(session *Session) (string, int64) {
 	if session == nil {
 		return "", 0
 	}
-	var id string
-	var seq int64
-	for _, msg := range session.GetMessages() {
-		if msg.ID == "" {
-			continue
+	msgs := session.GetMessages()
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if seq := MessageSequenceFromID(msgs[i].ID); seq > 0 {
+			return msgs[i].ID, seq
 		}
-		n, err := strconv.ParseInt(msg.ID, 10, 64)
-		if err != nil || n <= seq {
-			continue
-		}
-		id, seq = msg.ID, n
 	}
-	return id, seq
+	return "", 0
 }
 
-// messageSequenceFromID returns the persisted message sequence carried by a
-// message id, or 0 when the id is not a persisted row id.
-func messageSequenceFromID(id string) int64 {
+// MessageSequenceFromID returns the persisted message sequence carried by a
+// message id: the global messages.id row id. It returns 0 when id is not a
+// persisted row id. The value is monotonic per session but not contiguous:
+// other sessions and folded rows consume ids too, so clients pass the last
+// observed value as a cursor and must not infer missed events from numeric gaps.
+func MessageSequenceFromID(id string) int64 {
 	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
+	if err != nil || n <= 0 {
 		return 0
 	}
 	return n
@@ -2645,8 +2644,7 @@ const unbilledWriteTimeout = 5 * time.Second
 func (a *Agent) storeOnLastRow(ctx context.Context, session *Session, u Usage, span *observability.Span) (Message, bool, string) {
 	turn := sessionCurrentTurn(session)
 	last, found := session.FindMessage(func(m Message) bool {
-		seq, err := strconv.ParseInt(m.ID, 10, 64)
-		return m.Turn == turn && err == nil && seq > 0
+		return m.Turn == turn && MessageSequenceFromID(m.ID) > 0
 	})
 	switch {
 	case a.memory == nil || !a.memory.HasStore():
@@ -2658,7 +2656,7 @@ func (a *Agent) storeOnLastRow(ctx context.Context, session *Session, u Usage, s
 			zap.Float64("cost_usd", u.CostUSD))
 		return last, false, "no stored row in this turn"
 	}
-	seq, _ := strconv.ParseInt(last.ID, 10, 64)
+	seq := MessageSequenceFromID(last.ID)
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unbilledWriteTimeout)
 	defer cancel()
 	err := a.memory.addRowUsage(wctx, session.ID, seq, u)
@@ -2915,7 +2913,7 @@ func (a *Agent) appendMessageChecked(ctx context.Context, session *Session, msg 
 	}
 
 	if whole != "" {
-		id, _ := strconv.ParseInt(msg.ID, 10, 64)
+		id := MessageSequenceFromID(msg.ID)
 		a.memory.keepWhole(session.ID, msg.Turn, id, msg.ToolUseID, whole)
 	}
 
@@ -3048,10 +3046,9 @@ type Response struct {
 	// (for models that support extended thinking)
 	Thinking string
 
-	// MessageID and Sequence identify the persisted final assistant message
+	// PersistedMessageRef identifies the persisted final assistant message
 	// when the row was stored. Empty/zero when persistence failed.
-	MessageID string
-	Sequence  int64
+	types.PersistedMessageRef
 }
 
 // ToolExecution records a tool execution.

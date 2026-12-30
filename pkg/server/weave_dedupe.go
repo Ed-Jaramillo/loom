@@ -327,7 +327,7 @@ func awaitDedupeResult(ctx context.Context, entry *weaveDedupeEntry) (*loomv1.We
 // completedProgressFromResponse renders a joined run's terminal result as the
 // single COMPLETED event a StreamWeave duplicate receives.
 func completedProgressFromResponse(resp *loomv1.WeaveResponse) *loomv1.WeaveProgress {
-	return &loomv1.WeaveProgress{
+	progress := &loomv1.WeaveProgress{
 		Stage:     loomv1.ExecutionStage_EXECUTION_STAGE_COMPLETED,
 		Progress:  100,
 		Message:   "Query completed (joined in-flight duplicate request)",
@@ -340,9 +340,9 @@ func completedProgressFromResponse(resp *loomv1.WeaveResponse) *loomv1.WeaveProg
 		PartialContent: resp.Text,
 		ContextState:   resp.ContextState,
 		Cost:           resp.Cost,
-		MessageId:      resp.MessageId,
-		Sequence:       resp.Sequence,
 	}
+	applyWeaveResponseIdentityToProgress(progress, resp)
+	return progress
 }
 
 // SlotOriginMetadataKey is the gRPC metadata key the CLI uses to report

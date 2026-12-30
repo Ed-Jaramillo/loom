@@ -1390,7 +1390,7 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 	}
 
 	// Convert response to proto format
-	return &loomv1.WeaveResponse{
+	response := &loomv1.WeaveResponse{
 		Text:         resp.Content,
 		SessionId:    sessionID,
 		TraceId:      resolveWeaveTraceID(span, resp),
@@ -1398,9 +1398,9 @@ func (s *MultiAgentServer) Weave(ctx context.Context, req *loomv1.WeaveRequest) 
 		ContextState: contextState,
 		Cost:         buildWeaveCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
-		MessageId:    resp.MessageID,
-		Sequence:     resp.Sequence,
-	}, nil
+	}
+	applyResponseIdentityToWeaveResponse(response, resp)
+	return response, nil
 }
 
 // StreamWeave streams agent execution progress.
@@ -1627,6 +1627,11 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	// Stream progress events to client
 	var finalResult *agentResult
 	agentDone := false
+	// The server sends a terminal FAILED event after the agent's own failure
+	// event. Keep the latest persisted identity seen so that terminal event
+	// still tells a client where the stream's cursor ends.
+	var lastMessageID string
+	var lastSequence int64
 
 	for !agentDone || progressChan != nil {
 		select {
@@ -1651,9 +1656,8 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 				IsTokenStream:  event.IsTokenStream,
 				TokenCount:     event.TokenCount,
 				TtftMs:         event.TTFT,
-				MessageId:      event.MessageID,
-				Sequence:       event.Sequence,
 			}
+			applyProgressIdentity(protoProgress, event)
 
 			// Include HITL request if present. The shared converter keeps this
 			// stream's card identical to Weave's, context_json included — an
@@ -1665,6 +1669,9 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 			// Include tool lifecycle fields if present
 			applyToolLifecycleFields(protoProgress, event)
 			applyToolInputStreamFields(protoProgress, event)
+			if event.Sequence > 0 {
+				lastMessageID, lastSequence = event.MessageID, event.Sequence
+			}
 
 			// Send to client
 			if err := stream.Send(protoProgress); err != nil {
@@ -1700,9 +1707,9 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 			PartialContent: errContent,
 			TraceId:        resolveWeaveTraceID(span, finalResult.resp),
 		}
-		if finalResult.resp != nil {
-			failedProgress.MessageId = finalResult.resp.MessageID
-			failedProgress.Sequence = finalResult.resp.Sequence
+		applyResponseIdentity(failedProgress, finalResult.resp)
+		if failedProgress.Sequence == 0 {
+			applyPersistedIdentity(failedProgress, lastMessageID, lastSequence)
 		}
 		// Best-effort: if resp has partial content from synthesis fallback, include it
 		if finalResult.resp != nil && finalResult.resp.Content != "" {
@@ -1743,9 +1750,8 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		ContextState:   contextState,
 		Cost:           buildWeaveCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 		TraceId:        traceID,
-		MessageId:      resp.MessageID,
-		Sequence:       resp.Sequence,
 	}
+	applyResponseIdentity(completionProgress, resp)
 
 	// Record the terminal result for idempotency joiners (D1 dedupe).
 	dedupeFinal = &loomv1.WeaveResponse{
@@ -1756,9 +1762,8 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		ContextState: contextState,
 		Cost:         completionProgress.Cost,
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
-		MessageId:    resp.MessageID,
-		Sequence:     resp.Sequence,
 	}
+	applyResponseIdentityToWeaveResponse(dedupeFinal, resp)
 
 	return stream.Send(completionProgress)
 }
@@ -4008,10 +4013,7 @@ func (s *MultiAgentServer) GetConversationHistory(ctx context.Context, req *loom
 		return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
 	}
 
-	protoMessages := make([]*loomv1.Message, len(messages))
-	for i, msg := range messages {
-		protoMessages[i] = ConvertMessage(&msg)
-	}
+	protoMessages := ConvertMessages(messages)
 
 	return &loomv1.ConversationHistory{
 		SessionId: req.SessionId,
@@ -5517,7 +5519,7 @@ func (s *MultiAgentServer) SubscribeToSession(req *loomv1.SubscribeToSessionRequ
 		}
 
 		for _, msg := range messages {
-			seq := messageSequenceFromID(msg.ID)
+			seq := agent.MessageSequenceFromID(msg.ID)
 			if seq <= cursor {
 				continue
 			}
@@ -5597,16 +5599,6 @@ func (s *MultiAgentServer) SubscribeToSession(req *loomv1.SubscribeToSessionRequ
 			}
 		}
 	}
-}
-
-// messageSequenceFromID returns the persisted message sequence carried by a
-// message id, or 0 when the id is not a persisted row id.
-func messageSequenceFromID(id string) int64 {
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return n
 }
 
 // SetTrajectoryRecorder configures capture for agents created/reloaded directly

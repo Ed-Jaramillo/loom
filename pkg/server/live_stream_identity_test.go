@@ -10,8 +10,11 @@ import (
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type subscribeSessionStream struct {
@@ -51,18 +54,7 @@ func (s *subscribeSessionStream) SetTrailer(metadata.MD)       {}
 
 func newMessageIdentityServer(t *testing.T) (*MultiAgentServer, *agent.SessionStore) {
 	t.Helper()
-	store, err := agent.NewSessionStore(":memory:", observability.NewNoOpTracer())
-	if err != nil {
-		t.Fatalf("new session store: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	ag := agent.NewAgent(
-		&mockBackend{},
-		&mockLLMProvider{responses: []string{"hello from loom"}},
-		agent.WithMemory(agent.NewMemoryWithStore(store)),
-	)
-	srv := NewMultiAgentServer(map[string]*agent.Agent{"default": ag}, store)
-	srv.SetLogger(zap.NewNop())
+	srv, _, store := newMessageIdentityServerWithAgent(t)
 	return srv, store
 }
 
@@ -137,6 +129,227 @@ func TestWeave_ResponseCarriesPersistedMessageIdentity(t *testing.T) {
 	if resp.MessageId != final.ID || resp.Sequence != persistedSequence(t, final.ID) {
 		t.Errorf("Weave identity = (%q, %d), want (%q, %d)",
 			resp.MessageId, resp.Sequence, final.ID, persistedSequence(t, final.ID))
+	}
+}
+
+// dropCompleteStream delivers every progress event except COMPLETED, simulating
+// a client that lost the terminal event while the server persisted the turn.
+type dropCompleteStream struct {
+	*mockStreamWeaveStream
+}
+
+func (s *dropCompleteStream) Send(p *loomv1.WeaveProgress) error {
+	if p.Stage == loomv1.ExecutionStage_EXECUTION_STAGE_COMPLETED {
+		return status.Error(codes.Unavailable, "completion dropped")
+	}
+	return s.mockStreamWeaveStream.Send(p)
+}
+
+// Dropping COMPLETED must still leave the final persisted rows recoverable
+// from the last sequence seen before the drop: reconnecting with that cursor
+// returns exactly the rows after it, once, matching persisted history.
+func TestStreamWeave_DroppedCompletionReplaysMissedRowsFromCursor(t *testing.T) {
+	srv, _, store := newMessageIdentityServerWithAgent(t)
+	stream := &dropCompleteStream{mockStreamWeaveStream: &mockStreamWeaveStream{ctx: context.Background()}}
+	sessionID := "sess-drop-completion"
+
+	if err := srv.StreamWeave(&loomv1.WeaveRequest{Query: "hello", SessionId: sessionID}, stream); err == nil {
+		t.Fatal("StreamWeave succeeded, want the dropped COMPLETED error")
+	}
+	var cursor int64
+	for _, event := range stream.progress {
+		if event.Sequence > cursor {
+			cursor = event.Sequence
+		}
+	}
+	if cursor == 0 {
+		t.Fatal("no progress event carried a cursor before the drop")
+	}
+
+	// An intermediate synthetic row persisted without a live event represents
+	// the rows a client misses; it shares the same global id sequence.
+	if err := store.SaveMessage(context.Background(), sessionID, &agent.Message{
+		Role:      "empty_response_retry",
+		Content:   "retry nudge",
+		Timestamp: time.Now(),
+	}, false); err != nil {
+		t.Fatalf("SaveMessage synthetic: %v", err)
+	}
+	messages, err := store.LoadMessages(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("LoadMessages: %v", err)
+	}
+	var missed []agent.Message
+	for i := range messages {
+		if agent.MessageSequenceFromID(messages[i].ID) > cursor {
+			missed = append(missed, messages[i])
+		}
+	}
+	if len(missed) == 0 {
+		t.Fatal("drop test left no persisted rows after the cursor")
+	}
+	last := missed[len(missed)-1]
+	if last.Role != "empty_response_retry" {
+		t.Fatalf("last missed row role = %q, want the synthetic row", last.Role)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	replay := &subscribeSessionStream{ctx: ctx, cancel: cancel, want: len(missed)}
+	if err := srv.SubscribeToSession(&loomv1.SubscribeToSessionRequest{
+		SessionId:     sessionID,
+		AfterSequence: cursor,
+	}, replay); err != nil && err != context.Canceled {
+		t.Fatalf("SubscribeToSession: %v", err)
+	}
+	updates := replay.Updates()
+	if len(updates) != len(missed) {
+		t.Fatalf("replayed %d updates, want %d", len(updates), len(missed))
+	}
+	seen := make(map[string]bool)
+	for i, update := range updates {
+		newMsg := update.GetNewMessage()
+		if newMsg == nil {
+			t.Fatalf("update[%d] has no new_message", i)
+		}
+		wantSeq := agent.MessageSequenceFromID(missed[i].ID)
+		if newMsg.MessageId != missed[i].ID || newMsg.Sequence != wantSeq {
+			t.Errorf("update[%d] identity = (%q, %d), want (%q, %d)", i, newMsg.MessageId, newMsg.Sequence, missed[i].ID, wantSeq)
+		}
+		if newMsg.Content != missed[i].Content {
+			t.Errorf("update[%d] content = %q, want %q", i, newMsg.Content, missed[i].Content)
+		}
+		if seen[newMsg.MessageId] {
+			t.Errorf("message %q replayed twice", newMsg.MessageId)
+		}
+		seen[newMsg.MessageId] = true
+	}
+}
+
+// A failing turn must still end with a FAILED event that names the last
+// persisted row, and its sequence must never move backwards. The agent's own
+// StageFailed event is forwarded first; the server's terminal FAILED event is
+// the one a client treats as the last stream event and cursor.
+func TestStreamWeave_FailedTerminalCarriesPersistedIdentity(t *testing.T) {
+	builders := []struct {
+		name  string
+		build func(*agent.Agent, *agent.SessionStore) loomv1.LoomServiceServer
+	}{
+		{
+			name: "multi",
+			build: func(ag *agent.Agent, store *agent.SessionStore) loomv1.LoomServiceServer {
+				srv := NewMultiAgentServer(map[string]*agent.Agent{"default": ag}, store)
+				srv.SetLogger(zap.NewNop())
+				return srv
+			},
+		},
+		{
+			name: "single",
+			build: func(ag *agent.Agent, store *agent.SessionStore) loomv1.LoomServiceServer {
+				return NewServer(ag, store)
+			},
+		},
+	}
+	for _, tc := range builders {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := agent.NewSessionStore(":memory:", observability.NewNoOpTracer())
+			if err != nil {
+				t.Fatalf("new session store: %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			ag := agent.NewAgent(
+				&mockBackend{},
+				failingLLM{},
+				agent.WithMemory(agent.NewMemoryWithStore(store)),
+			)
+			srv := tc.build(ag, store)
+			sessionID := "sess-failed-" + tc.name
+			stream := &mockStreamWeaveStream{ctx: context.Background()}
+
+			err = srv.StreamWeave(&loomv1.WeaveRequest{Query: "hello", SessionId: sessionID}, stream)
+			if err == nil {
+				t.Fatal("StreamWeave succeeded, want the failing LLM error")
+			}
+			if len(stream.progress) == 0 {
+				t.Fatal("no progress events on failed turn")
+			}
+			msgs, loadErr := store.LoadMessages(context.Background(), sessionID)
+			if loadErr != nil {
+				t.Fatalf("LoadMessages: %v", loadErr)
+			}
+			if len(msgs) == 0 {
+				t.Fatal("failed turn persisted no rows")
+			}
+			final := msgs[len(msgs)-1]
+			last := stream.progress[len(stream.progress)-1]
+			if last.Stage != loomv1.ExecutionStage_EXECUTION_STAGE_FAILED {
+				t.Fatalf("terminal stage = %v, want FAILED", last.Stage)
+			}
+			if last.MessageId != final.ID || last.Sequence != persistedSequence(t, final.ID) {
+				t.Errorf("terminal FAILED identity = (%q, %d), want (%q, %d)",
+					last.MessageId, last.Sequence, final.ID, persistedSequence(t, final.ID))
+			}
+			var lastSeq int64
+			for i, event := range stream.progress {
+				if event.Sequence == 0 {
+					continue
+				}
+				if event.Sequence < lastSeq {
+					t.Errorf("progress[%d] sequence = %d, went backwards from %d", i, event.Sequence, lastSeq)
+				}
+				lastSeq = event.Sequence
+			}
+			if lastSeq == 0 {
+				t.Error("no progress event carried a persisted sequence")
+			}
+		})
+	}
+}
+
+// History must retain tool calls and match each tool result row to the
+// assistant tool call by ToolUseID, so a live history snapshot renders the same
+// tool-call detail as the live stream.
+func TestConvertMessages_AttachesToolCallsAndResults(t *testing.T) {
+	messages := []agent.Message{
+		{ID: "40", Role: "user", Content: "find it"},
+		{
+			ID:   "41",
+			Role: "assistant",
+			ToolCalls: []agent.ToolCall{{
+				ID:    "call-1",
+				Name:  "search",
+				Input: map[string]interface{}{"q": "loom"},
+			}},
+		},
+		{
+			ID:        "42",
+			Role:      "tool",
+			ToolUseID: "call-1",
+			ToolResult: &shuttle.Result{
+				Success:         true,
+				Data:            "found it",
+				ExecutionTimeMs: 12,
+			},
+		},
+		{ID: "43", Role: "assistant", Content: "answer"},
+	}
+
+	got := ConvertMessages(messages)
+	if len(got) != len(messages) {
+		t.Fatalf("ConvertMessages returned %d rows, want %d", len(got), len(messages))
+	}
+	if got[0].Sequence != 40 || got[3].Sequence != 43 {
+		t.Errorf("history sequences = (%d, %d), want (40, 43)", got[0].Sequence, got[3].Sequence)
+	}
+	call := got[1].ToolCalls
+	if len(call) != 1 {
+		t.Fatalf("assistant tool calls = %d, want 1", len(call))
+	}
+	if call[0].Name != "search" || call[0].ArgsJson == "" {
+		t.Errorf("tool call = (%q, %q), want name and args JSON", call[0].Name, call[0].ArgsJson)
+	}
+	if call[0].ResultJson == "" || !call[0].Success || call[0].DurationMs != 12 {
+		t.Errorf("tool result = (json=%q success=%v duration=%d), want matched result", call[0].ResultJson, call[0].Success, call[0].DurationMs)
 	}
 }
 
@@ -233,6 +446,62 @@ func TestSubscribeToSession_SendsNewPersistedMessageAfterCursor(t *testing.T) {
 	}
 	if update.Sequence <= cursor || update.MessageId == "" {
 		t.Errorf("live identity = (%q, %d), want sequence > %d", update.MessageId, update.Sequence, cursor)
+	}
+}
+
+// A sequence gap from another session's rows (or folded rows) is not a missed
+// message: the cursor is the persisted row id, and replay must still deliver
+// every same-session row after the last seen sequence exactly once.
+func TestSubscribeToSession_CursorSurvivesOtherSessionSequenceGaps(t *testing.T) {
+	srv, ag, store := newMessageIdentityServerWithAgent(t)
+	ctx := context.Background()
+	if _, err := ag.Chat(ctx, "sess-gap", "hello"); err != nil {
+		t.Fatalf("Chat sess-gap: %v", err)
+	}
+	// Another session consumes message ids between two rows of sess-gap.
+	if _, err := ag.Chat(ctx, "sess-other", "hello"); err != nil {
+		t.Fatalf("Chat sess-other: %v", err)
+	}
+	if err := store.SaveMessage(ctx, "sess-gap", &agent.Message{
+		Role:      "assistant",
+		Content:   "after other session",
+		Timestamp: time.Now(),
+	}, false); err != nil {
+		t.Fatalf("SaveMessage: %v", err)
+	}
+	msgs, err := store.LoadMessages(ctx, "sess-gap")
+	if err != nil {
+		t.Fatalf("LoadMessages: %v", err)
+	}
+	if len(msgs) < 3 {
+		t.Fatalf("sess-gap has %d rows, want at least 3", len(msgs))
+	}
+	previous := persistedSequence(t, msgs[len(msgs)-2].ID)
+	want := msgs[len(msgs)-1]
+	wantSeq := persistedSequence(t, want.ID)
+	if wantSeq <= previous+1 {
+		t.Fatalf("test setup produced no sequence gap: previous=%d next=%d", previous, wantSeq)
+	}
+
+	streamCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &subscribeSessionStream{ctx: streamCtx, cancel: cancel, want: 1}
+	if err := srv.SubscribeToSession(&loomv1.SubscribeToSessionRequest{
+		SessionId:     "sess-gap",
+		AfterSequence: previous,
+	}, stream); err != nil && err != context.Canceled {
+		t.Fatalf("SubscribeToSession: %v", err)
+	}
+	updates := stream.Updates()
+	if len(updates) != 1 {
+		t.Fatalf("replayed %d updates, want 1", len(updates))
+	}
+	update := updates[0].GetNewMessage()
+	if update == nil {
+		t.Fatal("update has no new_message")
+	}
+	if update.MessageId != want.ID || update.Sequence != wantSeq {
+		t.Errorf("replayed identity = (%q, %d), want (%q, %d)", update.MessageId, update.Sequence, want.ID, wantSeq)
 	}
 }
 
