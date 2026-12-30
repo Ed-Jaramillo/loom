@@ -814,6 +814,12 @@ type ProgressEvent struct {
 
 	// ToolCallID is a unique identifier correlating started/completed events for the same tool call
 	ToolCallID string
+
+	// MessageID and Sequence identify the latest persisted session message at
+	// the time the event was emitted. Token-stream events have no durable row of
+	// their own yet; the terminal server event names the final persisted message.
+	MessageID string
+	Sequence  int64
 }
 
 // ProgressCallback is called when agent execution progress occurs.

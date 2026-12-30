@@ -928,6 +928,14 @@ message WeaveResponse {
 
   // Context window state after this response
   ContextState context_state = 9;
+
+  // Persisted message identity of the final assistant message this response
+  // reports, when the row was stored. Empty when no message was persisted.
+  string message_id = 10;
+
+  // Monotonic per-session message sequence of the final assistant message
+  // (the persisted message id). Zero when no message was persisted.
+  int64 sequence = 11;
 }
 
 // WeaveProgress streams incremental updates during execution.
@@ -1068,6 +1076,17 @@ message WeaveProgress {
   // empty on intermediate events and when no tracer recorded the turn. A
   // joiner of a de-duplicated request receives the original turn's ID.
   string trace_id = 25;
+
+  // Latest persisted session message identity at the time this event was
+  // emitted. On COMPLETED/FAILED it identifies the turn's final persisted
+  // message when one exists. Clients use sequence as the replay cursor for
+  // SubscribeToSession after a dropped stream.
+  string message_id = 26;
+
+  // Monotonic per-session sequence of the persisted message identified by
+  // message_id (the persisted message id). Zero when no message has been
+  // persisted yet.
+  int64 sequence = 27;
 }
 
 // HITLRequestInfo carries information about a human-in-the-loop request.
@@ -1881,6 +1900,11 @@ message SubscribeToSessionRequest {
 
   // Optional: Agent ID to filter updates (empty = all agents in session)
   string agent_id = 2;
+
+  // Replay cursor: send only persisted messages whose sequence is greater
+  // than this value. Zero (default) sends the session's existing messages
+  // from the beginning, matching the existing first-subscribe behavior.
+  int64 after_sequence = 3;
 }
 
 // SessionUpdate represents a real-time update for a session.
@@ -1921,6 +1945,10 @@ message NewMessageUpdate {
 
   // Optional: Cost information for LLM responses
   CostInfo cost = 5;
+
+  // Persisted message identity and its monotonic per-session sequence.
+  string message_id = 6;
+  int64 sequence = 7;
 }
 
 // SessionStatusUpdate indicates session status changed.
@@ -2016,6 +2044,9 @@ message Message {
 
   // Cost for this message
   CostInfo cost = 6;
+
+  // Monotonic per-session message sequence (the persisted message id).
+  int64 sequence = 7;
 }
 
 // ToolCall represents a tool execution.

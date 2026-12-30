@@ -2695,6 +2695,14 @@
             "in": "query",
             "required": false,
             "type": "string"
+          },
+          {
+            "name": "afterSequence",
+            "description": "Replay cursor: send only persisted messages whose sequence is greater\nthan this value. Zero (default) sends the session's existing messages\nfrom the beginning, matching the existing first-subscribe behavior.",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "int64"
           }
         ],
         "tags": [
@@ -7891,6 +7899,11 @@
         "cost": {
           "$ref": "#/definitions/v1CostInfo",
           "title": "Cost for this message"
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64",
+          "description": "Monotonic per-session message sequence (the persisted message id)."
         }
       },
       "description": "Message represents a conversation message."
@@ -8064,6 +8077,14 @@
         "cost": {
           "$ref": "#/definitions/v1CostInfo",
           "title": "Optional: Cost information for LLM responses"
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Persisted message identity and its monotonic per-session sequence."
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64"
         }
       },
       "description": "NewMessageUpdate indicates a new message was added to the conversation."
@@ -11676,6 +11697,15 @@
         "traceId": {
           "type": "string",
           "description": "Trace ID of the turn: the request's root span (server.StreamWeave), or\nthe agent's turn span when the server has no tracer. Set on the terminal\nCOMPLETED event and on the FAILED event sent before an error status;\nempty on intermediate events and when no tracer recorded the turn. A\njoiner of a de-duplicated request receives the original turn's ID."
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Latest persisted session message identity at the time this event was\nemitted. On COMPLETED/FAILED it identifies the turn's final persisted\nmessage when one exists. Clients use sequence as the replay cursor for\nSubscribeToSession after a dropped stream."
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64",
+          "description": "Monotonic per-session sequence of the persisted message identified by\nmessage_id (the persisted message id). Zero when no message has been\npersisted yet."
         }
       },
       "description": "WeaveProgress streams incremental updates during execution."
@@ -11785,6 +11815,15 @@
         "contextState": {
           "$ref": "#/definitions/v1ContextState",
           "title": "Context window state after this response"
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Persisted message identity of the final assistant message this response\nreports, when the row was stored. Empty when no message was persisted."
+        },
+        "sequence": {
+          "type": "string",
+          "format": "int64",
+          "description": "Monotonic per-session message sequence of the final assistant message\n(the persisted message id). Zero when no message was persisted."
         }
       },
       "description": "WeaveResponse contains the execution result."

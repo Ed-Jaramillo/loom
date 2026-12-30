@@ -2281,6 +2281,19 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// route in. A message that names no known command is left alone.
 	a.loadSkillFromSlashCommand(ctx, session, userMessage)
 
+	// Every progress event carries the latest persisted message identity and
+	// sequence as a replay cursor. Token-stream events have no durable row of
+	// their own yet; the terminal event names the turn's final persisted row.
+	if p.progressCallback != nil {
+		originalProgress := p.progressCallback
+		p.progressCallback = func(event ProgressEvent) {
+			if id, seq := lastPersistedMessageIdentity(session); seq > 0 {
+				event.MessageID, event.Sequence = id, seq
+			}
+			originalProgress(event)
+		}
+	}
+
 	// Graph memory extraction of this message starts in runConversationLoop,
 	// after recall, so the turn's own facts are never recalled as past memory.
 
@@ -2438,7 +2451,7 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	// SUM(messages.cost) over the session equals the whole conversation's
 	// cost.
 	row := response.rowUsage()
-	_, replyPersisted := a.appendMessage(ctx, session, Message{
+	reply, replyPersisted := a.appendMessage(ctx, session, Message{
 		Role: "assistant",
 		// Turn-ending message: thinking text rides for persistence; no blocks
 		// are carried, as no later call of this turn replays them. (Settled
@@ -2462,6 +2475,10 @@ func (a *Agent) chat(ctx context.Context, sessionID string, userMessage string, 
 	}, false)
 	if !replyPersisted {
 		a.moveRefusedRowCost(ctx, session, row, span)
+	}
+	if replyPersisted {
+		response.MessageID = reply.ID
+		response.Sequence = messageSequenceFromID(reply.ID)
 	}
 	a.pruneFinishedTurn(ctx, session.ID, replyPersisted)
 
@@ -2542,6 +2559,37 @@ func setResponseTraceID(response *Response, span *observability.Span) {
 		response.Metadata = make(map[string]interface{})
 	}
 	response.Metadata["trace_id"] = span.TraceID
+}
+
+// lastPersistedMessageIdentity returns the highest numeric persisted message
+// id in session and its sequence. Messages without a database id are skipped.
+func lastPersistedMessageIdentity(session *Session) (string, int64) {
+	if session == nil {
+		return "", 0
+	}
+	var id string
+	var seq int64
+	for _, msg := range session.GetMessages() {
+		if msg.ID == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(msg.ID, 10, 64)
+		if err != nil || n <= seq {
+			continue
+		}
+		id, seq = msg.ID, n
+	}
+	return id, seq
+}
+
+// messageSequenceFromID returns the persisted message sequence carried by a
+// message id, or 0 when the id is not a persisted row id.
+func messageSequenceFromID(id string) int64 {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // recordConversationMetrics emits the six metrics that describe one completed
@@ -2999,6 +3047,11 @@ type Response struct {
 	// Thinking contains the agent's internal reasoning process
 	// (for models that support extended thinking)
 	Thinking string
+
+	// MessageID and Sequence identify the persisted final assistant message
+	// when the row was stored. Empty/zero when persistence failed.
+	MessageID string
+	Sequence  int64
 }
 
 // ToolExecution records a tool execution.

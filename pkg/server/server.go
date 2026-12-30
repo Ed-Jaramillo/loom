@@ -236,6 +236,8 @@ func (s *Server) Weave(ctx context.Context, req *loomv1.WeaveRequest) (_ *loomv1
 		ContextState: contextState,
 		Cost:         buildWeaveCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
+		MessageId:    resp.MessageID,
+		Sequence:     resp.Sequence,
 	}, nil
 }
 
@@ -343,6 +345,8 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 				IsTokenStream:  event.IsTokenStream,
 				TokenCount:     event.TokenCount,
 				TtftMs:         event.TTFT,
+				MessageId:      event.MessageID,
+				Sequence:       event.Sequence,
 			}
 
 			// Include HITL request info if present
@@ -413,6 +417,8 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		ContextState:   contextState,
 		Cost:           buildWeaveCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
 		TraceId:        resolveWeaveTraceID(span, resp),
+		MessageId:      resp.MessageID,
+		Sequence:       resp.Sequence,
 	}
 
 	return stream.Send(completionProgress)
@@ -1589,6 +1595,7 @@ func ConvertMessage(m *agent.Message) *loomv1.Message {
 		Role:      m.Role,
 		Content:   m.Content,
 		Timestamp: m.Timestamp.Unix(),
+		Sequence:  messageSequenceFromID(m.ID),
 	}
 }
 
