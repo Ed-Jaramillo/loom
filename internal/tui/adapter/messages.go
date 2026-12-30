@@ -88,7 +88,7 @@ func ProtoToMessage(m *loomv1.Message, sessionID string) message.Message {
 			msg.AddPart(message.ToolResult{
 				ToolCallID: toolCallID,
 				Content:    tc.ResultJson,
-				IsError:    false, // Could parse result to detect errors
+				IsError:    !tc.Success,
 			})
 		}
 	}

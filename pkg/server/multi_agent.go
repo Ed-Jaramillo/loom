@@ -1630,8 +1630,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 	// The server sends a terminal FAILED event after the agent's own failure
 	// event. Keep the latest persisted identity seen so that terminal event
 	// still tells a client where the stream's cursor ends.
-	var lastMessageID string
-	var lastSequence int64
+	var lastRef types.PersistedMessageRef
 
 	for !agentDone || progressChan != nil {
 		select {
@@ -1670,7 +1669,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 			applyToolLifecycleFields(protoProgress, event)
 			applyToolInputStreamFields(protoProgress, event)
 			if event.Sequence > 0 {
-				lastMessageID, lastSequence = event.MessageID, event.Sequence
+				lastRef = types.PersistedMessageRef{MessageID: event.MessageID, Sequence: event.Sequence}
 			}
 
 			// Send to client
@@ -1699,23 +1698,20 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		// before we return the gRPC error. Without this, the client stream ends
 		// abruptly and the user sees zero content after many tool calls.
 		errContent := sanitizeUTF8(fmt.Sprintf("Agent execution failed: %v", finalResult.err))
-		failedProgress := &loomv1.WeaveProgress{
-			Stage:          loomv1.ExecutionStage_EXECUTION_STAGE_FAILED,
-			Progress:       100,
-			Message:        errContent,
-			Timestamp:      time.Now().Unix(),
-			PartialContent: errContent,
-			TraceId:        resolveWeaveTraceID(span, finalResult.resp),
-		}
-		applyResponseIdentity(failedProgress, finalResult.resp)
-		if failedProgress.Sequence == 0 {
-			applyPersistedIdentity(failedProgress, lastMessageID, lastSequence)
-		}
+		message, partialContent := errContent, errContent
 		// Best-effort: if resp has partial content from synthesis fallback, include it
 		if finalResult.resp != nil && finalResult.resp.Content != "" {
-			failedProgress.PartialContent = sanitizeUTF8(finalResult.resp.Content)
-			failedProgress.Message = "Agent completed with errors"
+			partialContent = sanitizeUTF8(finalResult.resp.Content)
+			message = "Agent completed with errors"
 		}
+		failedProgress := newTerminalFailedProgress(
+			message,
+			partialContent,
+			resolveWeaveTraceID(span, finalResult.resp),
+			responseRef(finalResult.resp, lastRef),
+		)
+		// Best-effort: the returned error status is the authoritative failure;
+		// a send failure here already means the client cannot receive it.
 		_ = stream.Send(failedProgress)
 		return wrapAgentError(finalResult.err)
 	}
@@ -1751,7 +1747,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		Cost:           buildWeaveCostInfo(ag.GetLLMProviderName(), ag.GetLLMModel(), resp),
 		TraceId:        traceID,
 	}
-	applyResponseIdentity(completionProgress, resp)
+	applyResponseIdentityOrLast(completionProgress, resp, lastRef)
 
 	// Record the terminal result for idempotency joiners (D1 dedupe).
 	dedupeFinal = &loomv1.WeaveResponse{
@@ -1763,7 +1759,7 @@ func (s *MultiAgentServer) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.L
 		Cost:         completionProgress.Cost,
 		Metadata:     buildExecutionMetadata(resp, contextState, time.Since(weaveStart)),
 	}
-	applyResponseIdentityToWeaveResponse(dedupeFinal, resp)
+	applyResponseIdentityToWeaveResponseOrLast(dedupeFinal, resp, lastRef)
 
 	return stream.Send(completionProgress)
 }
@@ -4013,7 +4009,7 @@ func (s *MultiAgentServer) GetConversationHistory(ctx context.Context, req *loom
 		return nil, status.Errorf(codes.Internal, "failed to load messages: %v", err)
 	}
 
-	protoMessages := ConvertMessages(messages)
+	protoMessages := convertMessages(messages)
 
 	return &loomv1.ConversationHistory{
 		SessionId: req.SessionId,

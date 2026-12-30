@@ -411,8 +411,8 @@ func TestStreamWeaveRootSpan_AgentFailure(t *testing.T) {
 	// failingLLM (spawn_task_test.go) fails every call.
 	ag := agent.NewAgent(&mockBackend{}, failingLLM{}, agent.WithTracer(tr))
 
-	// The multi-agent server sends a FAILED event before the error status;
-	// that event carries the trace ID.
+	// Both servers send a terminal FAILED event before the error status; the
+	// server's terminal event carries the trace ID.
 	multi := NewMultiAgentServer(map[string]*agent.Agent{"default": ag}, nil)
 	multi.SetTracer(tr)
 	stream := &mockStreamWeaveStream{ctx: context.Background()}
@@ -425,15 +425,23 @@ func TestStreamWeaveRootSpan_AgentFailure(t *testing.T) {
 	assert.Equal(t, root.TraceID, last.TraceId)
 	assertErrorRoot(t, tr, "server.StreamWeave", status.Code(err))
 
-	// The single-agent server returns the error status only.
+	// The single-agent server also sends its terminal FAILED event. The
+	// agent's earlier StageFailed event (forwarded first) has no trace ID.
 	tr.Reset()
 	single := NewServer(ag, nil)
 	single.SetTracer(tr)
 	stream = &mockStreamWeaveStream{ctx: context.Background()}
 	err = single.StreamWeave(&loomv1.WeaveRequest{Query: "q"}, stream)
 	require.Error(t, err)
-	for _, p := range stream.progress {
-		assert.Empty(t, p.TraceId)
+	require.NotEmpty(t, stream.progress)
+	last = stream.progress[len(stream.progress)-1]
+	require.Equal(t, loomv1.ExecutionStage_EXECUTION_STAGE_FAILED, last.Stage)
+	root = rootSpan(t, tr, "server.StreamWeave")
+	assert.Equal(t, root.TraceID, last.TraceId)
+	for i, p := range stream.progress {
+		if i < len(stream.progress)-1 {
+			assert.Empty(t, p.TraceId)
+		}
 	}
 	assertErrorRoot(t, tr, "server.StreamWeave", status.Code(err))
 

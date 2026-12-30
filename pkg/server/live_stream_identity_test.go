@@ -11,6 +11,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/agent"
 	"github.com/teradata-labs/loom/pkg/observability"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/types"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -226,10 +227,11 @@ func TestStreamWeave_DroppedCompletionReplaysMissedRowsFromCursor(t *testing.T) 
 	}
 }
 
-// A failing turn must still end with a FAILED event that names the last
-// persisted row, and its sequence must never move backwards. The agent's own
-// StageFailed event is forwarded first; the server's terminal FAILED event is
-// the one a client treats as the last stream event and cursor.
+// A failing turn must still end with a server FAILED event that names the last
+// persisted row, and its sequence must never move backwards or disappear after
+// a persisted event. The agent's own StageFailed event is forwarded first; the
+// server's terminal FAILED event is the one a client treats as the last stream
+// event and cursor.
 func TestStreamWeave_FailedTerminalCarriesPersistedIdentity(t *testing.T) {
 	builders := []struct {
 		name  string
@@ -290,14 +292,17 @@ func TestStreamWeave_FailedTerminalCarriesPersistedIdentity(t *testing.T) {
 					last.MessageId, last.Sequence, final.ID, persistedSequence(t, final.ID))
 			}
 			var lastSeq int64
+			seenPositive := false
 			for i, event := range stream.progress {
-				if event.Sequence == 0 {
-					continue
+				if event.Sequence > 0 {
+					seenPositive = true
+					if event.Sequence < lastSeq {
+						t.Errorf("progress[%d] sequence = %d, went backwards from %d", i, event.Sequence, lastSeq)
+					}
+					lastSeq = event.Sequence
+				} else if seenPositive {
+					t.Errorf("progress[%d] lost its persisted sequence after %d", i, lastSeq)
 				}
-				if event.Sequence < lastSeq {
-					t.Errorf("progress[%d] sequence = %d, went backwards from %d", i, event.Sequence, lastSeq)
-				}
-				lastSeq = event.Sequence
 			}
 			if lastSeq == 0 {
 				t.Error("no progress event carried a persisted sequence")
@@ -334,7 +339,7 @@ func TestConvertMessages_AttachesToolCallsAndResults(t *testing.T) {
 		{ID: "43", Role: "assistant", Content: "answer"},
 	}
 
-	got := ConvertMessages(messages)
+	got := convertMessages(messages)
 	if len(got) != len(messages) {
 		t.Fatalf("ConvertMessages returned %d rows, want %d", len(got), len(messages))
 	}
@@ -350,6 +355,120 @@ func TestConvertMessages_AttachesToolCallsAndResults(t *testing.T) {
 	}
 	if call[0].ResultJson == "" || !call[0].Success || call[0].DurationMs != 12 {
 		t.Errorf("tool result = (json=%q success=%v duration=%d), want matched result", call[0].ResultJson, call[0].Success, call[0].DurationMs)
+	}
+}
+
+func TestConvertMessages_FailedAndOversizedToolResults(t *testing.T) {
+	messages := []agent.Message{
+		{
+			ID:   "50",
+			Role: "assistant",
+			ToolCalls: []agent.ToolCall{
+				{ID: "call-fail", Name: "query", Input: map[string]interface{}{"sql": "select 1"}},
+				{ID: "call-big", Name: "query", Input: map[string]interface{}{"sql": "select 2"}},
+			},
+		},
+		{
+			ID:        "51",
+			Role:      "tool",
+			ToolUseID: "call-fail",
+			ToolResult: &shuttle.Result{
+				Success: false,
+				Error:   &shuttle.Error{Code: "E_QUERY", Message: "boom"},
+			},
+		},
+		{
+			// Oversized result: the store clears ToolResult but keeps bounded content.
+			ID:        "52",
+			Role:      "tool",
+			ToolUseID: "call-big",
+			Content:   "large bounded result",
+		},
+	}
+
+	got := convertMessages(messages)
+	calls := got[0].ToolCalls
+	if len(calls) != 2 {
+		t.Fatalf("assistant tool calls = %d, want 2", len(calls))
+	}
+	if calls[0].Success || calls[0].ResultJson == "" || calls[0].Error != "boom" {
+		t.Errorf("failed result = (success=%v json=%q error=%q), want error state", calls[0].Success, calls[0].ResultJson, calls[0].Error)
+	}
+	if !calls[1].Success || calls[1].ResultJson != "large bounded result" {
+		t.Errorf("oversized result = (success=%v json=%q), want bounded content attached", calls[1].Success, calls[1].ResultJson)
+	}
+}
+
+func TestResponseIdentityFallsBackToLastPersisted(t *testing.T) {
+	last := types.PersistedMessageRef{MessageID: "9", Sequence: 9}
+
+	var completed loomv1.WeaveProgress
+	applyResponseIdentityOrLast(&completed, &agent.Response{}, last)
+	if completed.MessageId != "9" || completed.Sequence != 9 {
+		t.Errorf("empty response identity fallback = (%q, %d), want (\"9\", 9)", completed.MessageId, completed.Sequence)
+	}
+
+	var withFinal loomv1.WeaveProgress
+	applyResponseIdentityOrLast(&withFinal, &agent.Response{MessageID: "10", Sequence: 10}, last)
+	if withFinal.MessageId != "10" || withFinal.Sequence != 10 {
+		t.Errorf("final response identity = (%q, %d), want (\"10\", 10)", withFinal.MessageId, withFinal.Sequence)
+	}
+
+	var unary loomv1.WeaveResponse
+	applyResponseIdentityToWeaveResponseOrLast(&unary, &agent.Response{}, last)
+	if unary.MessageId != "9" || unary.Sequence != 9 {
+		t.Errorf("unary fallback = (%q, %d), want (\"9\", 9)", unary.MessageId, unary.Sequence)
+	}
+}
+
+func TestGetConversationHistory_CarriesToolCallsAndResults(t *testing.T) {
+	srv, ag, store := newMessageIdentityServerWithAgent(t)
+	ctx := context.Background()
+	const sessionID = "sess-history-tools"
+	if _, err := ag.Chat(ctx, sessionID, "hello"); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if err := store.SaveMessage(ctx, sessionID, &agent.Message{
+		Role: "assistant",
+		ToolCalls: []agent.ToolCall{{
+			ID:    "call-history",
+			Name:  "query",
+			Input: map[string]interface{}{"sql": "select 1"},
+		}},
+		Timestamp: time.Now(),
+	}, false); err != nil {
+		t.Fatalf("SaveMessage assistant: %v", err)
+	}
+	if err := store.SaveMessage(ctx, sessionID, &agent.Message{
+		Role:      "tool",
+		ToolUseID: "call-history",
+		ToolResult: &shuttle.Result{
+			Success:         true,
+			Data:            "rows",
+			ExecutionTimeMs: 7,
+		},
+		Timestamp: time.Now(),
+	}, false); err != nil {
+		t.Fatalf("SaveMessage tool: %v", err)
+	}
+
+	history, err := srv.GetConversationHistory(ctx, &loomv1.GetConversationHistoryRequest{SessionId: sessionID})
+	if err != nil {
+		t.Fatalf("GetConversationHistory: %v", err)
+	}
+	var call *loomv1.ToolCall
+	for _, m := range history.Messages {
+		for _, tc := range m.ToolCalls {
+			if tc.Name == "query" {
+				call = tc
+			}
+		}
+	}
+	if call == nil {
+		t.Fatal("history did not carry the assistant tool call")
+	}
+	if call.ArgsJson == "" || call.ResultJson == "" || !call.Success || call.DurationMs != 7 {
+		t.Errorf("history tool call = (args=%q result=%q success=%v duration=%d), want attached result", call.ArgsJson, call.ResultJson, call.Success, call.DurationMs)
 	}
 }
 

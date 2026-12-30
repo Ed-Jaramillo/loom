@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -31,7 +32,9 @@ type recoveryServer struct {
 	streamProgress []*loomv1.WeaveProgress
 	streamErr      error
 	history        []*loomv1.Message
+	historyErr     error
 	subFirst       []*loomv1.SessionUpdate
+	subSecond      []*loomv1.SessionUpdate
 	subRequests    []*loomv1.SubscribeToSessionRequest
 }
 
@@ -47,6 +50,9 @@ func (s *recoveryServer) StreamWeave(_ *loomv1.WeaveRequest, stream loomv1.LoomS
 func (s *recoveryServer) GetConversationHistory(_ context.Context, req *loomv1.GetConversationHistoryRequest) (*loomv1.ConversationHistory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.historyErr != nil {
+		return nil, s.historyErr
+	}
 	return &loomv1.ConversationHistory{
 		SessionId:  req.GetSessionId(),
 		Messages:   s.history,
@@ -59,6 +65,7 @@ func (s *recoveryServer) SubscribeToSession(req *loomv1.SubscribeToSessionReques
 	s.subRequests = append(s.subRequests, req)
 	call := len(s.subRequests)
 	first := s.subFirst
+	second := s.subSecond
 	s.mu.Unlock()
 	if call == 1 {
 		for _, update := range first {
@@ -67,6 +74,11 @@ func (s *recoveryServer) SubscribeToSession(req *loomv1.SubscribeToSessionReques
 			}
 		}
 		return status.Error(codes.Unavailable, "subscription dropped")
+	}
+	for _, update := range second {
+		if err := stream.Send(update); err != nil {
+			return err
+		}
 	}
 	<-stream.Context().Done()
 	return stream.Context().Err()
@@ -106,15 +118,7 @@ func setupRecoveryAdapter(t *testing.T, srv *recoveryServer) (*CoordinatorAdapte
 
 	events := make(chan tea.Msg, 100)
 	ca := NewCoordinatorAdapter(client.Wrap(conn), events)
-	t.Cleanup(func() {
-		ca.mu.Lock()
-		for _, cancel := range ca.sessionSubscriptions {
-			if cancel != nil {
-				cancel()
-			}
-		}
-		ca.mu.Unlock()
-	})
+	t.Cleanup(ca.StopSubscriptions)
 	return ca, events
 }
 
@@ -265,7 +269,9 @@ func TestRunStartsCursorSubscriptionForNonCoordinatorAgent(t *testing.T) {
 			Sequence:       11,
 		}},
 		streamErr: status.Error(codes.Unavailable, "stream dropped"),
-		history:   []*loomv1.Message{{Id: "11", Role: "assistant", Content: "partial", Sequence: 11}},
+		// The snapshot stops at sequence 10; cursor 11 can only come from
+		// WeaveProgress, so this test genuinely exercises that path.
+		history: []*loomv1.Message{{Id: "10", Role: "user", Content: "hello", Sequence: 10}},
 	}
 	ca, _ := setupRecoveryAdapter(t, srv)
 	ca.SetAgentID("regular-agent")
@@ -288,5 +294,83 @@ func TestRunStartsCursorSubscriptionForNonCoordinatorAgent(t *testing.T) {
 	}
 	if got := ca.sessionSequence("sess-1"); got != 11 {
 		t.Errorf("cursor = %d, want 11 after WeaveProgress sequence", got)
+	}
+}
+
+// If the history snapshot fails after a dropped stream, rows the subscription
+// suppressed while the stream was busy must be replayed from the cursor rather
+// than skipped. The cursor must not advance for undelivered rows.
+func TestDroppedStreamReplaysRowsWhenSnapshotFails(t *testing.T) {
+	srv := &recoveryServer{
+		streamProgress: []*loomv1.WeaveProgress{{
+			Stage:          loomv1.ExecutionStage_EXECUTION_STAGE_LLM_GENERATION,
+			PartialContent: "partial",
+			MessageId:      "11",
+			Sequence:       11,
+		}},
+		streamErr:  status.Error(codes.Unavailable, "stream dropped"),
+		historyErr: errors.New("history unavailable"),
+		subSecond: []*loomv1.SessionUpdate{{
+			SessionId: "sess-1",
+			UpdateType: &loomv1.SessionUpdate_NewMessage{
+				NewMessage: &loomv1.NewMessageUpdate{
+					Role: "assistant", Content: "missed answer", MessageId: "12", Sequence: 12,
+				},
+			},
+		}},
+	}
+	ca, events := setupRecoveryAdapter(t, srv)
+	ca.SetAgentID("regular-agent")
+
+	if _, err := ca.Run(context.Background(), "sess-1", "hello"); err == nil {
+		t.Fatal("Run succeeded, want the dropped-stream error")
+	}
+
+	var seenReplay int
+	deadline := time.After(8 * time.Second)
+	for {
+		reqs := srv.subscriptionRequests()
+		cursorSent := len(reqs) > 0 && reqs[len(reqs)-1].GetAfterSequence() == 11
+		if cursorSent && seenReplay > 0 {
+			break
+		}
+		select {
+		case raw := <-events:
+			ev, ok := raw.(pubsub.Event[message.Message])
+			if !ok {
+				continue
+			}
+			if ev.Payload.ID == "12" {
+				seenReplay++
+				if ev.Payload.Content().Text != "missed answer" {
+					t.Errorf("replayed content = %q, want missed answer", ev.Payload.Content().Text)
+				}
+			}
+		case <-deadline:
+			t.Fatalf("did not replay the missed row after snapshot failure; requests=%d replayed=%d", len(reqs), seenReplay)
+		}
+	}
+	if seenReplay != 1 {
+		t.Errorf("replayed the missed row %d times, want once", seenReplay)
+	}
+	if got := ca.sessionSequence("sess-1"); got != 12 {
+		t.Errorf("cursor = %d, want 12 after replay", got)
+	}
+}
+
+func TestStopSubscriptionsCancelsAndForgetsEverySession(t *testing.T) {
+	ca := NewCoordinatorAdapter(nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	ca.sessionSubscriptions["sess-1"] = cancel
+
+	ca.StopSubscriptions()
+
+	if len(ca.sessionSubscriptions) != 0 {
+		t.Fatalf("StopSubscriptions left %d subscriptions", len(ca.sessionSubscriptions))
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("StopSubscriptions did not cancel the session subscription")
 	}
 }

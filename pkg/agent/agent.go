@@ -3046,9 +3046,10 @@ type Response struct {
 	// (for models that support extended thinking)
 	Thinking string
 
-	// PersistedMessageRef identifies the persisted final assistant message
+	// MessageID and Sequence identify the persisted final assistant message
 	// when the row was stored. Empty/zero when persistence failed.
-	types.PersistedMessageRef
+	MessageID string
+	Sequence  int64
 }
 
 // ToolExecution records a tool execution.

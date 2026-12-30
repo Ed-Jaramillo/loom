@@ -162,11 +162,6 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 					if newMsg == nil {
 						return
 					}
-					// Advance for every delivered update, including roles the
-					// TUI does not add as new bubbles, so a reconnect never
-					// replays them.
-					c.advanceSessionSequence(sessionID, newMsg.GetSequence())
-
 					// The subscription only feeds the TUI new bubbles. User and
 					// tool rows already have live handling; assistant replies and
 					// synthetic notes (which must render as non-user notes) are
@@ -174,12 +169,17 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 					// later history snapshot deduplicates by identity, not text.
 					role := message.Role(newMsg.GetRole())
 					if role != message.Assistant && !agentcore.IsSyntheticWireUserRole(string(role)) {
+						// Not rendered as a subscription bubble. Advance for these
+						// roles so a reconnect does not replay rows the snapshot
+						// will render anyway.
+						c.advanceSessionSequence(sessionID, newMsg.GetSequence())
 						return
 					}
 					// While this session's local Weave stream is in flight the
 					// live progress events own the visible bubbles; the
-					// history snapshot reconciles at the end. Advance the
-					// cursor but do not add a duplicate live bubble.
+					// history snapshot reconciles at the end. Leave the cursor
+					// behind until the snapshot succeeds, so a failed snapshot
+					// still replays these rows on reconnect.
 					if !isCoordinatorAgent(agentID) && c.sessionBusy(sessionID, agentID) {
 						return
 					}
@@ -197,6 +197,7 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 							Payload: msg,
 						}
 					}
+					c.advanceSessionSequence(sessionID, newMsg.GetSequence())
 				})
 				if subscribeCtx.Err() != nil {
 					return
@@ -457,11 +458,19 @@ func (c *CoordinatorAdapter) Run(ctx context.Context, sessionID, prompt string, 
 func (c *CoordinatorAdapter) sessionBusy(sessionID, agentID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.sessionBusyLocked(sessionID, agentID)
+}
+
+// sessionBusyLocked is sessionBusy with c.mu held.
+func (c *CoordinatorAdapter) sessionBusyLocked(sessionID, agentID string) bool {
 	if agentID != "" && c.busyAgents[agentID] {
 		return true
 	}
-	mapped := c.sessionToAgent[sessionID]
-	return mapped != "" && c.busyAgents[mapped]
+	mapped, exists := c.sessionToAgent[sessionID]
+	if !exists {
+		mapped = c.agentID
+	}
+	return c.busyAgents[mapped]
 }
 
 // isCoordinatorAgent reports whether agentID is a workflow coordinator. Such
@@ -485,8 +494,11 @@ func (c *CoordinatorAdapter) emitPersistedHistory(ctx context.Context, sessionID
 		return false // keep the live view; recovery remains best-effort
 	}
 	msgs := make([]message.Message, 0, len(history))
+	var maxSequence int64
 	for _, m := range history {
-		c.advanceSessionSequence(sessionID, m.GetSequence())
+		if seq := m.GetSequence(); seq > maxSequence {
+			maxSequence = seq
+		}
 		msgs = append(msgs, ProtoToMessage(m, sessionID))
 	}
 	event := pubsub.Event[[]message.Message]{
@@ -495,6 +507,9 @@ func (c *CoordinatorAdapter) emitPersistedHistory(ctx context.Context, sessionID
 	}
 	select {
 	case c.events <- event:
+		// The snapshot has replaced the visible list; only now is it safe to
+		// move the cursor past rows the subscription suppressed while busy.
+		c.advanceSessionSequence(sessionID, maxSequence)
 		return true
 	case <-time.After(5 * time.Second):
 		return false
@@ -516,15 +531,7 @@ func (c *CoordinatorAdapter) IsBusy(agentID string) bool {
 func (c *CoordinatorAdapter) IsSessionBusy(sessionID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	// Look up which agent owns this session
-	agentID, exists := c.sessionToAgent[sessionID]
-	if !exists {
-		// Session not tracked, check default agent
-		agentID = c.agentID
-	}
-
-	return c.busyAgents[agentID]
+	return c.sessionBusyLocked(sessionID, "")
 }
 
 // QueuedPrompts returns the number of queued prompts.
@@ -557,6 +564,23 @@ func (c *CoordinatorAdapter) CancelAll() {
 	for _, cancelFunc := range c.agentCancelFunc {
 		if cancelFunc != nil {
 			cancelFunc()
+		}
+	}
+}
+
+// StopSubscriptions cancels and forgets every session subscription. Call on
+// shutdown or when the owning session is closed.
+func (c *CoordinatorAdapter) StopSubscriptions() {
+	c.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(c.sessionSubscriptions))
+	for sessionID, cancel := range c.sessionSubscriptions {
+		delete(c.sessionSubscriptions, sessionID)
+		cancels = append(cancels, cancel)
+	}
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
 		}
 	}
 }

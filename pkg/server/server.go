@@ -321,9 +321,7 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 	// Stream progress events to client
 	var finalResult *agentResult
 	agentDone := false
-	var lastMessageID string
-	var lastSequence int64
-	var lastStage loomv1.ExecutionStage
+	var lastRef types.PersistedMessageRef
 
 	for !agentDone || progressChan != nil {
 		select {
@@ -360,9 +358,8 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 			applyToolLifecycleFields(protoProgress, event)
 			applyToolInputStreamFields(protoProgress, event)
 			if event.Sequence > 0 {
-				lastMessageID, lastSequence = event.MessageID, event.Sequence
+				lastRef = types.PersistedMessageRef{MessageID: event.MessageID, Sequence: event.Sequence}
 			}
-			lastStage = protoProgress.Stage
 
 			// Send to client
 			if err := stream.Send(protoProgress); err != nil {
@@ -391,23 +388,16 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		// Same status mapping as Weave and the multi-agent StreamWeave:
 		// cancellation, deadline, and provider capacity failures keep
 		// retryable codes instead of collapsing into Internal.
-		if lastStage != loomv1.ExecutionStage_EXECUTION_STAGE_FAILED {
-			// A failure that happened before the agent emitted its own failed
-			// event still gets a terminal FAILED event. Carry the last persisted
-			// identity so a client can use it as a cursor; the agent's own
-			// StageFailed event is already terminal when it was forwarded.
-			errContent := sanitizeUTF8(fmt.Sprintf("Agent execution failed: %v", finalResult.err))
-			failed := &loomv1.WeaveProgress{
-				Stage:          loomv1.ExecutionStage_EXECUTION_STAGE_FAILED,
-				Progress:       100,
-				Message:        errContent,
-				Timestamp:      time.Now().Unix(),
-				PartialContent: errContent,
-				TraceId:        resolveWeaveTraceID(span, finalResult.resp),
-			}
-			applyPersistedIdentity(failed, lastMessageID, lastSequence)
-			_ = stream.Send(failed)
-		}
+		errContent := sanitizeUTF8(fmt.Sprintf("Agent execution failed: %v", finalResult.err))
+		failed := newTerminalFailedProgress(
+			errContent,
+			errContent,
+			resolveWeaveTraceID(span, finalResult.resp),
+			responseRef(finalResult.resp, lastRef),
+		)
+		// Best-effort: the returned error status is the authoritative failure;
+		// a send failure here already means the client cannot receive it.
+		_ = stream.Send(failed)
 		return wrapAgentError(finalResult.err)
 	}
 
@@ -441,7 +431,7 @@ func (s *Server) StreamWeave(req *loomv1.WeaveRequest, stream loomv1.LoomService
 		Cost:           buildWeaveCostInfo(s.agent.GetLLMProviderName(), s.agent.GetLLMModel(), resp),
 		TraceId:        resolveWeaveTraceID(span, resp),
 	}
-	applyResponseIdentity(completionProgress, resp)
+	applyResponseIdentityOrLast(completionProgress, resp, lastRef)
 
 	return stream.Send(completionProgress)
 }
@@ -689,7 +679,7 @@ func (s *Server) GetConversationHistory(ctx context.Context, req *loomv1.GetConv
 		}
 		filtered = append(filtered, messages[i])
 	}
-	protoMessages := ConvertMessages(filtered)
+	protoMessages := convertMessages(filtered)
 
 	return &loomv1.ConversationHistory{
 		SessionId: req.SessionId,

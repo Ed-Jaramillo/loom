@@ -3,7 +3,7 @@
 
 Technical specification for real-time streaming in Loom via StreamWeave and SubscribeToSession RPCs.
 
-**Version**: v1.3.0
+**Version**: v1.4.0
 **Protocol**: gRPC server streaming, HTTP/SSE
 **API**: `StreamWeave` RPC, `SubscribeToSession` RPC
 
@@ -425,9 +425,10 @@ Trace ID of the turn. Use it to look the turn up in the trace backend (`GetTrace
 |-------|------------|
 | `COMPLETED` (terminal success) | Set |
 | `COMPLETED` sent to a joiner of a de-duplicated request (same idempotency key) | The original turn's ID |
-| `FAILED` sent before the error status (multi-agent server) | Set |
+| `FAILED` sent before the error status (server terminal event; both multi-agent and single-agent servers) | Set |
+| The agent's own `StageFailed` event forwarded before the server's terminal `FAILED` event | Empty |
 | Every intermediate event (token stream, tool, HITL, progress) | Empty |
-| A failure returned only as a gRPC status, with no `FAILED` event | No event, no ID |
+| A failure rejected before any stream event (gRPC status only) | No event, no ID |
 
 **Source of the ID**:
 - The server has a tracer: the ID of the request's root span, `server.StreamWeave` (`server.Weave` for the unary RPC). The root span starts before the session lookup, so the session load, the agent's turn span (`agent.chat_with_progress` / `agent.chat`) and the LLM and tool spans under it share the trace.
@@ -1486,7 +1487,7 @@ The persisted session is the source of truth; `WeaveProgress` and `SubscribeToSe
 
 - **StreamWeave**: every `WeaveProgress` carries the `message_id`/`sequence` of the latest persisted message at emission. Token-stream events name the persisted row that existed then (usually the user turn or an intermediate row); the turn's final assistant row is persisted only at the end, so its identity arrives with the terminal `COMPLETED` event. The server's terminal `FAILED` event carries the last persisted identity when one exists. The server does not resume a `Weave` request mid-turn; a client recovers by reading `GetConversationHistory` for the session (the same view a restart renders) and by reconnecting `SubscribeToSession` from its last seen sequence to replay persisted messages it missed.
 - **SubscribeToSession**: pass the last seen `sequence` as `after_sequence`. The server replays only persisted messages after it (zero replays from the beginning), then continues with new messages. Reconnecting at the last delivered sequence returns the missed messages once and no duplicates.
-- **Clients**: the Loom TUI starts a session subscription for every agent and reconnects it from the last sequence carried by `WeaveProgress`, so a dropped stream has a cursor replay path; it also reconciles the visible conversation with `GetConversationHistory` after a turn or a dropped stream. Tauriel reconciles with `GetConversationHistory`. Persisted rows the live stream never carried then render immediately instead of only after reopening the session.
+- **Clients**: the Loom TUI starts a session subscription for every agent and reconnects it from the last observed persisted sequence (carried by `WeaveProgress`, `SubscribeToSession` updates, or the history snapshot), so a dropped stream has a cursor replay path; it also reconciles the visible conversation with `GetConversationHistory` after a turn or a dropped stream. Tauriel reconciles with `GetConversationHistory`. Persisted rows the live stream never carried then render immediately instead of only after reopening the session.
 
 ### Synthetic-Role Render Contract
 
@@ -1548,7 +1549,7 @@ Coordinator kicks off 2-hour data analysis workflow. User closes CLI, opens a ne
 | **Observability** | Final result only | Stage-by-stage visibility | Sub-agent message visibility |
 | **First Response** | Blocks until done | <1ms (progress start) | <5ms (subscription setup) |
 | **Event Content** | Single result | Stage, progress %, tool name, HITL, latest persisted message identity/sequence | Message role/content, persisted message identity/sequence, status |
-| **Replay control** | None mid-call; reconcile via `GetConversationHistory` | None mid-call; reconcile via `GetConversationHistory` | `after_sequence` replay cursor |
+| **Replay control** | None mid-call; reconcile via `GetConversationHistory` | No mid-call resume; reconcile via `GetConversationHistory` and replay persisted rows with `SubscribeToSession(after_sequence)` | `after_sequence` replay cursor |
 | **Session State** | Not tracked | Not tracked | 🚧 Proto-defined but status_change events not yet emitted |
 | **Multiple Agents** | Single agent | Single agent | Multiple sub-agents (coordinator + workers) |
 | **Workflow Pattern** | Request/response | Single-agent execution | Multi-agent delegation |
